@@ -343,6 +343,39 @@ from(bucket: "{RAW_BUCKET}")
         wide.index.name = "time"
         return wide
 
+    def read_last_before(self, bindings: list[Binding], at: datetime,
+                         lookback: timedelta) -> pd.DataFrame:
+        """What each sensor last said in the stretch before `at`: at most one
+        value per column, at the time it was said."""
+        if not bindings:
+            return pd.DataFrame()
+        wanted = " or ".join(f'r._measurement == "raw_{_flux_tag(b.name)}"' for b in bindings)
+        flux = f'''
+from(bucket: "{RAW_BUCKET}")
+  |> range(start: {(at - lookback).isoformat()}, stop: {at.isoformat()})
+  |> filter(fn: (r) => {wanted})
+  |> filter(fn: (r) => r._field == "num" or r._field == "str")
+  |> last()
+  |> keep(columns: ["_time", "_value", "_measurement"])
+'''
+        try:
+            df = self.query_api.query_data_frame(flux)
+        except Exception as exc:
+            log.warning("read_last_before failed (%d sensors): %s", len(bindings), exc)
+            return pd.DataFrame()
+        if isinstance(df, list):
+            df = pd.concat(df, ignore_index=True) if df else pd.DataFrame()
+        if df.empty or "_measurement" not in df.columns:
+            return pd.DataFrame()
+        df = df.assign(_time=pd.to_datetime(df["_time"], utc=True)).sort_values("_time")
+        series = {}
+        for meas, sub in df.groupby("_measurement"):
+            row = sub.iloc[-1]                  # a changed tag makes a second series
+            series[str(meas)[4:]] = pd.Series([row["_value"]], index=[row["_time"]])
+        wide = pd.concat(series, axis=1)
+        wide.index.name = "time"
+        return wide
+
     # ── features ───────────────────────────────────────────────────────────
     def write_features(self, person: str, feature_set: str, rows: pd.DataFrame) -> None:
         points = []

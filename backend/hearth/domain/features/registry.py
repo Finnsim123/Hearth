@@ -48,7 +48,7 @@ def all_recipes() -> dict[Role, Recipe]:
     return dict(_REGISTRY)
 
 
-PIPELINE_VERSION = "6"  # bump when extract_windows adds/changes columns (v6: <binding>_missing)
+PIPELINE_VERSION = "7"  # bump when extract_windows adds/changes columns (v7: values are held)
 
 
 def feature_set_version(extra: list[dict] | None = None,
@@ -94,20 +94,25 @@ def active_feature_set_version(repo, spec=None) -> str:
     return feature_set_version(composites, tg, spec)
 
 
-# ── default recipe set (ffill limits ported from the prototype) ────────────
+# ── default recipe set ─────────────────────────────────────────────────────
+# Home Assistant sends a value only when it CHANGES. A player that starts at
+# 20:00 says so once, a phone's sleep focus once a night. So a value counts
+# until the next one, for at most HOLD_MIN: long enough for a night, short
+# enough that a dead sensor stops counting.
+HOLD_MIN = 720
 # window_min = per-role lookback ending at the shared 30-min window edge.
 # Fast/event-like roles look back minutes (responsive); slow accumulators look
 # back hours (a 3-h step delta is meaningful, a 15-min one is noise).
-register(Recipe(Role.PRESENCE,  X.presence,   5,    0.0, suffixes=("frac", "any", "transitions"), window_min=15))
-register(Recipe(Role.BED,       X.bed,        10,  -1.0, suffixes=("mean", "max", "occupied"), window_min=30))
-register(Recipe(Role.POWER,     X.power,      10,   0.0, suffixes=("on", "max_w"), window_min=30))
-register(Recipe(Role.LIGHT,     X.light,      240,  0.0, suffixes=("on_last", "on_frac"), window_min=30))
-register(Recipe(Role.MEDIA,     X.media,      5,    0.0, suffixes=("playing", "paused", "active"), window_min=15))
-register(Recipe(Role.ENV,       X.env,        120,  0.0, suffixes=("mean", "delta", "max"), window_min=60))
+register(Recipe(Role.PRESENCE,  X.presence,   HOLD_MIN,    0.0, suffixes=("frac", "any", "transitions"), window_min=15))
+register(Recipe(Role.BED,       X.bed,        HOLD_MIN,  -1.0, suffixes=("mean", "max", "occupied"), window_min=30))
+register(Recipe(Role.POWER,     X.power,      HOLD_MIN,   0.0, suffixes=("on", "max_w"), window_min=30))
+register(Recipe(Role.LIGHT,     X.light,      HOLD_MIN,  0.0, suffixes=("on_last", "on_frac"), window_min=30))
+register(Recipe(Role.MEDIA,     X.media,      HOLD_MIN,    0.0, suffixes=("playing", "paused", "active"), window_min=15))
+register(Recipe(Role.ENV,       X.env,        HOLD_MIN,  0.0, suffixes=("mean", "delta", "max"), window_min=60))
 register(Recipe(Role.PERSON,    X.person,     10080, -1.0, slow_sensor=True, suffixes=("home_last", "home_frac"), window_min=30))
-register(Recipe(Role.FOCUS,     X.focus,      10,   0.0, suffixes=("on_last",), window_min=30))
+register(Recipe(Role.FOCUS,     X.focus,      HOLD_MIN,   0.0, suffixes=("on_last",), window_min=30))
 register(Recipe(Role.ALARM_TIME, X.alarm_time, 10080, 0.0, slow_sensor=True, suffixes=("minutes_until", "imminent"), window_min=30))
 register(Recipe(Role.DOOR,      X.door,       0,    0.0, suffixes=("opened_any", "open_count"), window_min=30))
 register(Recipe(Role.STEPS,     X.steps,      30,   0.0, suffixes=("delta",), window_min=180))
 register(Recipe(Role.BATTERY,   X.battery,    120,  0.0, suffixes=("delta",), window_min=180))
-register(Recipe(Role.CUSTOM,    X.custom,     30,   0.0, suffixes=("mean", "max", "delta"), window_min=30))
+register(Recipe(Role.CUSTOM,    X.custom,     HOLD_MIN,   0.0, suffixes=("mean", "max", "delta"), window_min=30))

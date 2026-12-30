@@ -18,7 +18,7 @@ import pandas as pd
 
 from ..schemas import Binding, Role
 from .composites import apply_composites
-from .registry import active_feature_set_version, all_recipes, recipe_for
+from .registry import HOLD_MIN, active_feature_set_version, all_recipes, recipe_for
 from .spec_builder import load_active_spec
 
 log = logging.getLogger(__name__)
@@ -249,20 +249,70 @@ def refresh_room_graph(tsdb, repo, days: int = 14) -> dict[str, list[str]]:
     return graph
 
 
-def prepare(raw: pd.DataFrame, bindings: list[Binding]) -> pd.DataFrame:
-    """1-min resample + per-ROLE forward-fill limits (role metadata, ADR-8)."""
+# With nothing heard from ANY sensor for this long, the recording was down, not
+# the house quiet: values are not carried into or across such a hole.
+HOLE_MIN = 120
+
+
+def prepare(raw: pd.DataFrame, bindings: list[Binding],
+            end: datetime | None = None,
+            read_from: datetime | None = None) -> pd.DataFrame:
+    """1-min resample + per-ROLE holding of the last value (role metadata,
+    ADR-8). `end` extends the grid past the last report, so a quiet last minute
+    still knows what is on. Rows before `read_from` are only what each sensor
+    last said, so silence there means nothing."""
     if raw.empty:
         return raw
-    df = raw.resample("1min").last()
+    # numbers next to texts can arrive as objects; as those they'd be no events
+    df = raw.resample("1min").last().infer_objects()
+    if end is not None:
+        last = pd.Timestamp(end).floor("1min")
+        if last > df.index[-1]:
+            df = df.reindex(pd.date_range(df.index[0], last, freq="1min", name=df.index.name))
+    minute = pd.Series(range(len(df)), index=df.index, dtype=float)
+    reported = df.notna().any(axis=1)
+    if read_from is not None:
+        reported |= df.index < pd.Timestamp(read_from)
+    heard = minute.where(reported).ffill()
+    hole = (minute - heard) > HOLE_MIN
+    stretch = (hole & ~hole.shift(fill_value=False)).cumsum()
     by_name = {b.name: b for b in bindings}
     for col in df.columns:
         b = by_name.get(col)
         if b is None:
             continue
-        limit = recipe_for(b.role).ffill_limit_min
-        if limit > 0:
+        recipe = recipe_for(b.role)
+        limit = recipe.ffill_limit_min
+        if limit <= 0:
+            continue
+        if recipe.slow_sensor or not hole.any():
             df[col] = df[col].ffill(limit=limit)
+        else:
+            df[col] = df[col].groupby(stretch).ffill(limit=limit)
     return df
+
+
+def held_bindings(bindings: list[Binding]) -> list[Binding]:
+    """Sensors whose value from before a window still counts in it (the slow
+    ones are read far back by read_raw itself)."""
+    return [b for b in bindings
+            if not recipe_for(b.role).slow_sensor
+            and recipe_for(b.role).ffill_limit_min >= HOLD_MIN]
+
+
+def load_prepared(tsdb, bindings: list[Binding], start: datetime,
+                  end: datetime) -> pd.DataFrame:
+    """Raw values for [start, end], pre-rolled for the longest look-back and with
+    what each sensor last said before that."""
+    # cover the slowest role's lookback
+    first = start - timedelta(minutes=max(120, max_window_min(bindings)))
+    raw = tsdb.read_raw(bindings, first, end)
+    last_before = getattr(tsdb, "read_last_before", None)
+    if last_before is not None:
+        seed = last_before(held_bindings(bindings), first, timedelta(minutes=HOLD_MIN))
+        if not seed.empty:
+            raw = seed if raw.empty else pd.concat([seed, raw]).sort_index()
+    return prepare(raw, bindings, end, first) if not raw.empty else raw
 
 
 def window_grid(start: datetime, end: datetime, stride_min: int) -> list[datetime]:
@@ -456,9 +506,7 @@ def build_windows(tsdb, repo, person_id: str, start: datetime, end: datetime,
     spec = load_active_spec(repo)
     room_graph = repo.get_setting("room.graph") or {}
     anchors = detect_anchors(bindings)             # dist_to_<anchor> features
-    preroll = max(120, max_window_min(bindings))   # cover the slowest role's lookback
-    raw = tsdb.read_raw(bindings, start - timedelta(minutes=preroll), end)
-    prepared = prepare(raw, bindings) if not raw.empty else raw
+    prepared = load_prepared(tsdb, bindings, start, end)
     grid = window_grid(start, end, stride_min)
     if not grid:
         return pd.DataFrame()

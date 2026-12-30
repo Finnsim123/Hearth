@@ -24,7 +24,7 @@ import pandas as pd
 
 from ..features.pipeline import (WINDOW, _bucket, bindings_for_person,
                                   compute_features, detect_anchors,
-                                  max_window_min, prepare)
+                                  load_prepared)
 from ..features.presence import AWAY, gate_row, presence_state
 from ..features.spec_builder import load_active_spec
 from ..schemas import Prediction
@@ -73,9 +73,7 @@ def current_window_features(tsdb, repo, person_id: str):
     spec = load_active_spec(repo)
     end = datetime.now(timezone.utc)
     start = end - WINDOW
-    preroll = max(120, max_window_min(bindings))   # cover the slowest role's lookback
-    raw = tsdb.read_raw(bindings, start - timedelta(minutes=preroll), end)
-    prepared = prepare(raw, bindings) if not raw.empty else raw
+    prepared = load_prepared(tsdb, bindings, start, end)
     return compute_features(prepared, bindings, [start], tz, composites, lag_features, tg, spec,
                             room_graph=repo.get_setting("room.graph") or {},
                             anchors=detect_anchors(bindings))

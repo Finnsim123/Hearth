@@ -49,7 +49,9 @@ def bed(series: pd.Series, b: Binding) -> dict[str, float]:
 
 def power(series: pd.Series, b: Binding) -> dict[str, float]:
     s = _num(series).dropna()
-    thr = float(b.options.get("on_threshold", 10.0))
+    # a plug's switch says 0 or 1, not watts
+    on_off = b.entity_id.startswith(_ON_OFF_DOMAINS)
+    thr = 0.5 if on_off else float(b.options.get("on_threshold", 10.0))
     if s.empty:
         return {"on": math.nan, "max_w": math.nan}
     return {"on": float(s.max() > thr), "max_w": float(s.max())}
