@@ -76,12 +76,14 @@ from(bucket: "{source_bucket}")
 
 def _import_binding(store: InfluxStore, source_bucket: str, b: Binding,
                     start: datetime, end: datetime) -> int:
-    object_id = b.entity_id.split(".", 1)[-1]
+    domain, _, object_id = b.entity_id.rpartition(".")
     candidates = [
         # merged layout: measurement == full entity id
         f'r._measurement == "{b.entity_id}"',
-        # default layout: any measurement, entity_id tag == object id
-        f'r["entity_id"] == "{object_id}"',
+        # default layout: any measurement, entity_id tag == object id. The domain tag
+        # tells a phone's tracker from its media player of the same name.
+        f'r["entity_id"] == "{object_id}" and '
+        f'(not exists r["domain"] or r["domain"] == "{domain}")',
     ]
     imported = 0
     chosen: str | None = None          # lock the layout once we find data

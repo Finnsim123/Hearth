@@ -60,3 +60,19 @@ def test_numbers_still_come_in():
     ("Some place", "not_home"), ("unavailable", None)])
 def test_no_place_name_is_ever_stored(state, stored):
     assert coerce_value(b(Role.PERSON, "person.a"), state) == ("str", stored)
+
+
+def test_same_name_in_another_domain_is_not_mixed_in():
+    asked = []
+
+    class Store:
+        class query_api:
+            @staticmethod
+            def query_data_frame(flux):
+                asked.append(flux)
+                return pd.DataFrame()
+
+    import_history(Store(), "ha", [b(Role.MEDIA, "media_player.phone")],
+                   START, START + timedelta(days=1))
+    assert any('r["entity_id"] == "phone"' in q and 'r["domain"] == "media_player"' in q
+               for q in asked)
