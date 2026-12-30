@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 
 RAW_BUCKET, FEAT_BUCKET, ML_BUCKET = "hearth_raw", "hearth_features", "hearth_ml"
 
+FEATURE_READ_DAYS = 14
+
 # Raw-signal retention default (days). Raw is only the SOURCE features are built
 # from + the window the live health/behaviour views look back over — it is NOT
 # the model corpus, so it doesn't need to be kept forever. The FEATURE bucket
@@ -349,6 +351,26 @@ from(bucket: "{RAW_BUCKET}")
 
     def read_features(self, person: str, feature_set: str,
                       start: datetime, end: datetime) -> pd.DataFrame:
+        """The feature matrix of [start, end). Read a slice at a time: the pivot
+        is held in InfluxDB's memory, and a year of it would not fit there."""
+        frames, cursor = [], start
+        while cursor < end:
+            stop = min(cursor + timedelta(days=FEATURE_READ_DAYS), end)
+            df = self._read_feature_slice(person, feature_set, cursor, stop)
+            if not df.empty:
+                frames.append(df)
+            cursor = stop
+        if not frames:
+            return pd.DataFrame()
+        if len(frames) == 1:
+            return frames[0]
+        out = pd.concat(frames)
+        # a sensor added halfway has no column in the older slices
+        return out.fillna({c: 1.0 for c in out.columns
+                           if c.endswith("_missing")}).sort_index()
+
+    def _read_feature_slice(self, person: str, feature_set: str,
+                            start: datetime, end: datetime) -> pd.DataFrame:
         # drop tag/system columns BEFORE the pivot: smaller payload over the wire
         # and a narrower pivot (these aren't needed — we filtered on them already).
         flux = f'''

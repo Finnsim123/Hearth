@@ -494,3 +494,19 @@ def test_tap_opens_the_answers_without_login(api):
 async def test_new_devices_stay_off_the_phone():
     from hearth.domain.onboarding import device_watch
     assert not hasattr(device_watch, "_push")
+
+
+def test_a_year_of_features_is_read_in_slices(monkeypatch):
+    from hearth.adapters.influx_store import FEATURE_READ_DAYS, InfluxStore
+    store, asked = InfluxStore.__new__(InfluxStore), []
+
+    def part(person, fset, start, end):
+        asked.append((start, end))
+        extra = {"new_missing": 0.0, "new": 1.0} if len(asked) > 1 else {}
+        return pd.DataFrame({"x": [1.0], **extra}, index=[pd.Timestamp(start)])
+    monkeypatch.setattr(store, "_read_feature_slice", part, raising=False)
+    out = store.read_features("alice", "f", T0, T0 + timedelta(days=365))
+    assert asked[0][0] == T0 and asked[-1][1] == T0 + timedelta(days=365)
+    assert all(b[0] == a[1] for a, b in zip(asked, asked[1:]))
+    assert max(e - s for s, e in asked) <= timedelta(days=FEATURE_READ_DAYS)
+    assert len(out) == len(asked) and out["new_missing"].iloc[0] == 1.0

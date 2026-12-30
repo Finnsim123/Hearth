@@ -27,6 +27,14 @@ def _status(repo, stage: str, **extra) -> None:
                      {"stage": stage, "at": datetime.now(timezone.utc).isoformat(), **extra})
 
 
+def _given_start(pending: dict) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(pending["start"]))
+    except (KeyError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
 async def run_fast_track(repo, tsdb, store, notifier=None, events=None) -> None:
     pending = repo.get_setting("fasttrack.pending")
     if not pending or tsdb is None:
@@ -48,7 +56,9 @@ async def run_fast_track(repo, tsdb, store, notifier=None, events=None) -> None:
         # Import the FULL history this home recorded — not a fixed window. Probe
         # the source bucket's earliest timestamp; optionally cap with
         # import.max_days (0/unset = no cap → take everything).
-        earliest = await asyncio.to_thread(earliest_source_time, tsdb, source_bucket)
+        # "start" (ISO date) skips the probe, which is heavy on a large bucket.
+        earliest = _given_start(pending) or await asyncio.to_thread(
+            earliest_source_time, tsdb, source_bucket)
         start = earliest or (end - timedelta(days=FALLBACK_DAYS))
         cap_days = int(repo.get_setting("import.max_days", 0) or 0)
         if cap_days:
