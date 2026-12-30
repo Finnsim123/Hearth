@@ -114,7 +114,10 @@ def predict_current(person_id: str, tsdb, repo, store) -> Prediction | None:
                           confidence=1.0, probabilities={slug: 1.0},
                           explanation=[(f"known: {detail}", 1.0)])
         return override_prediction(pred, override) if override else pred
-    est = store.load(record)
+    from .predictor import open_model
+    est = open_model(store, record)
+    if est is None:
+        return None                             # the grid lane answers with rules
     row = gate_row(est.predict_proba(feats).iloc[-1], presence)
 
     # recent history for transition prior + hysteresis (newest first)

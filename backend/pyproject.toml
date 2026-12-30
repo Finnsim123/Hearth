@@ -14,7 +14,7 @@ dependencies = [
     "influxdb-client>=1.45",
     "pandas>=2.2",
     "numpy>=1.26",
-    "scikit-learn>=1.5",
+    "scikit-learn==1.10.0",   # exact: saved models only open in the version that made them
     "joblib>=1.4",
     "shap>=0.46",
     "aiohttp>=3.10",          # HA WebSocket client

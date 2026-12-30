@@ -28,6 +28,23 @@ FACT_VERSION = "fact-v0"  # foundational ground-truth gate (away/asleep): basis 
                           # (foundational_facts_design §5 cascade; presence.py).
 
 
+_unreadable: set[str] = set()
+
+
+def open_model(store, record):
+    """The model's estimator, or None when its file can't be opened (made by
+    another scikit-learn, damaged, gone). One broken file must not leave a
+    person without predictions; it is said once, not every window."""
+    try:
+        return store.load(record)
+    except Exception:
+        if record.version not in _unreadable:
+            _unreadable.add(record.version)
+            log.exception("model %s can't be opened, the rules take over until "
+                          "a new one is trained", record.version)
+        return None
+
+
 def _rules_predict(repo, feats: pd.DataFrame, person_id: str):
     default_activity = repo.get_setting("default_activity", "home") or "home"
     labels, basis = bootstrap_labels(repo.rules(), feats, person_id,
@@ -81,6 +98,11 @@ def predict_person(person_id: str, tsdb, repo, store) -> list[Prediction]:
 
     promoted = [m for m in repo.models(person_id) if m.promoted]
     record = next((m for m in promoted if m.node == "root"), None)
+    est = None
+    if record is not None and not model_todo.empty:
+        est = open_model(store, record)
+        if est is None:
+            record = None                       # unreadable model: the rules answer
     # per-node conformal thresholds ride inside each record's metrics, so the
     # threshold always matches the model that produced the probabilities
     conformals = {m.node: (m.metrics or {}).get("conformal") for m in promoted}
@@ -92,7 +114,6 @@ def predict_person(person_id: str, tsdb, repo, store) -> list[Prediction]:
     rule_basis: dict = {}
     version = RULES_VERSION
     if not model_todo.empty and record is not None:
-        est = store.load(record)
         probs = est.predict_proba(model_todo)
         explains = est.explain(model_todo)  # all windows: explanation + evidence
         version = record.version

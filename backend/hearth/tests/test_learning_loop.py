@@ -434,3 +434,29 @@ def test_bed_direction(entity, options, value, occupied):
     from hearth.domain.features.extractors import bed
     b = Binding(entity_id=entity, role=Role.BED, name="bed", options=options)
     assert bed(pd.Series([value] * 4), b)["occupied"] == occupied
+
+
+# ── after a time switched off ──────────────────────────────────────────────
+def test_windows_without_sensor_data_are_not_learned_from(fast):
+    feats, truth = _world(4)
+    names = ("laptop", "desk", "tv", "co2")
+    dark = np.arange(len(feats)) < len(feats) // 2
+    for n in names:
+        feats[f"{n}_missing"] = dark.astype(float)
+    feats["pad_missing"] = 1.0                  # one sensor that is always silent
+    assert list(trainer.seen_windows(feats)) == list(~dark)
+    assert not trainer.seen_windows(feats[dark]).any()
+    repo = HomeRepo()
+    ts = FakeTsdb(feats[dark], active_feature_set_version(repo))
+    assert train_person("alice", ts, repo, FakeStore()) is None
+
+
+def test_unreadable_model_hands_over_to_the_rules():
+    class Broken:
+        def load(self, _):
+            raise ValueError("saved by another version")
+    row = pd.DataFrame({"co2": [700.0]},
+                       index=[pd.Timestamp.now(tz="UTC").floor("5min") - pd.Timedelta(minutes=30)])
+    repo = LiveRepo([])
+    ts = FakeTsdb(row, active_feature_set_version(repo))
+    assert predict_person("alice", ts, repo, Broken())[0].model_version == "rules-v0"

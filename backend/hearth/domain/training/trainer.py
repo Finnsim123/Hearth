@@ -10,6 +10,8 @@ import logging
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
+
 from ..features.registry import active_feature_set_version
 from ..labeling.merge import merge_labels
 from ..labeling.rules import bootstrap_labels
@@ -20,6 +22,19 @@ from .evaluate import evaluate_model, wilson_interval
 log = logging.getLogger(__name__)
 
 MIN_TRAIN_WINDOWS = 100
+BLIND_SHARE = 0.25     # fewer live sensors than this share of normal = not observed
+
+
+def seen_windows(feats: pd.DataFrame) -> pd.Series:
+    """Which windows were actually observed. While Hearth or the sensors were
+    off, every column holds a stand-in value; learning from those teaches that
+    a silent house is an activity."""
+    flags = [c for c in feats.columns if c.endswith("_missing")]
+    if not flags:
+        return pd.Series(True, index=feats.index)
+    live = (feats[flags] < 0.5).sum(axis=1)
+    usual = live[live > 0].median() if (live > 0).any() else 0
+    return (live > 0) & (live >= BLIND_SHARE * usual)
 VAL_DAYS = 7
 RECENCY_HALF_LIFE_DAYS = 21  # last week counts ~2x vs a month ago (thesillyhome's
                              # recency-weighting idea — drift mitigation without forgetting)
@@ -230,6 +245,12 @@ def train_person(person_id: str, tsdb, repo, store,
                          person_id, built)
         except Exception:
             log.exception("feature-history rebuild failed for %s", person_id)
+    if len(feats):
+        seen = seen_windows(feats)
+        if not seen.all():
+            log.info("[%s] leaving out %d of %d windows without sensor data",
+                     person_id, int((~seen).sum()), len(feats))
+            feats = feats[seen]
     if len(feats) < cfg.min_train_windows:
         log.info("[%s] %d windows < %d — skip", person_id, len(feats), cfg.min_train_windows)
         return None
