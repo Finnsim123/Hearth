@@ -15,7 +15,7 @@ type Activity = { slug: string; name: string; enabled: boolean };
 const KNOWN: IconName[] = ["sleeping", "away", "home", "cooking", "eating", "movie", "working"];
 const icon = (s: string): IconName => (KNOWN.includes(s as IconName) ? (s as IconName) : "activities");
 const fmt = (iso: string) =>
-  new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 function QuestionCard({ q, activities, onDone }: {
   q: Question; activities: Activity[]; onDone: () => void;
@@ -30,7 +30,8 @@ function QuestionCard({ q, activities, onDone }: {
     mutationFn: (slug: string) =>
       fetch(`/api/inbox/${q.id}/answer`, { method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ answer: slug }) }),
+        body: JSON.stringify({ answer: slug }) })
+        .then((r) => { if (!r.ok) throw new Error(String(r.status)); }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["inbox"] });
       onDone();
@@ -63,13 +64,17 @@ function QuestionCard({ q, activities, onDone }: {
           Skip
         </button>
       </div>
+      {answer.isError && (
+        <span role="alert" style={{ fontSize: 13, color: "var(--danger)" }}>
+          That answer wasn't saved. Try again.</span>
+      )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {options.map((slug, i) => (
-          <button key={slug} className={i === 0 ? "btn btn-primary" : "btn btn-secondary"}
+        {options.map((slug) => (
+          <button key={slug} className="btn btn-secondary"
                   disabled={answer.isPending} onClick={() => answer.mutate(slug)}
                   style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
             {dot(slug)}<Icon name={icon(slug)} size={15} />
-            {(i === 0 ? "✓ " : "") + slug.replace("_", " ")}
+            {activities.find((a) => a.slug === slug)?.name ?? slug.replace("_", " ")}
           </button>
         ))}
       </div>

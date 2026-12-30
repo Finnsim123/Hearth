@@ -22,13 +22,13 @@ type Pred = { time: string; predicted: string; smoothed: string; confidence: num
 type Person = { id: string; name: string; avatar?: string | null; enabled: boolean };
 type Journey = { recording_since: string | null; days: number; events_24h: number;
                  sensors_bound: number; milestones: { recording: boolean; patterns: boolean; model: boolean } };
-type Question = { id: number; person_id: string; window_ts: string; predicted: string;
+type Question = { id: number; person_id: string; window_ts: string; moment?: string; predicted: string;
                   confidence: number; alternatives: string[] };
 type Activity = { slug: string; name: string; enabled: boolean };
 
 const icon = (a: string): IconName =>
   (["sleeping", "away", "home", "cooking", "eating", "movie", "working"].includes(a) ? (a as IconName) : "activities");
-const t = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const t = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 /** Hero: the member's avatar "inside" the activity scene — face on the bed. */
 function Scene({ activity, person }: { activity: string; person: Person }) {
@@ -341,8 +341,9 @@ function QuestionRow({ q, activities }: { q: Question; activities: Activity[] })
   const send = async (slug: string) => {
     setBusy(true);
     try {
-      await fetch(`/api/inbox/${q.id}/answer`, { method: "POST",
+      const r = await fetch(`/api/inbox/${q.id}/answer`, { method: "POST",
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ answer: slug }) });
+      if (!r.ok) throw new Error(String(r.status));
       qc.invalidateQueries({ queryKey: ["inbox"] });
       qc.invalidateQueries({ queryKey: ["predictions"] });
       qc.invalidateQueries({ queryKey: ["predictions_week"] });
@@ -355,6 +356,8 @@ function QuestionRow({ q, activities }: { q: Question; activities: Activity[] })
   };
   // "No, it was…" options: model's alternatives first, then the rest of the
   // taxonomy, minus the activity we just rejected.
+  const nameOf = (slug: string) =>
+    (activities.find((a) => a.slug === slug)?.name ?? slug.replace("_", " ")).toLowerCase();
   const drop = new Set([q.predicted]);
   const options = [...q.alternatives, ...activities.filter((a) => a.enabled).map((a) => a.slug)]
     .filter((s, i, arr) => !drop.has(s) && arr.indexOf(s) === i).slice(0, 7);
@@ -363,15 +366,16 @@ function QuestionRow({ q, activities }: { q: Question; activities: Activity[] })
       <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
         <Icon name="question" size={18} />
         <span style={{ fontSize: 14, flex: 1, minWidth: 180 }}>
-          {t(q.window_ts)} — was <strong style={{ fontWeight: 500, textTransform: "capitalize" }}>{q.person_id}</strong>{" "}
-          {q.predicted.replace("_", " ")}? <span style={{ color: "var(--text-dim)" }}>({Math.round(q.confidence * 100)}% sure)</span>
+          What was <strong style={{ fontWeight: 500, textTransform: "capitalize" }}>{q.person_id}</strong>{" "}
+          doing at {t(q.moment ?? q.window_ts)}?{" "}
+          <span style={{ color: "var(--text-dim)" }}>My guess: {nameOf(q.predicted)}, {Math.round(q.confidence * 100)}% sure</span>
         </span>
         {!choosing ? (
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn btn-primary" disabled={busy} onClick={() => send(q.predicted)}
-                    style={{ minWidth: 64 }}>Yes</button>
+                    style={{ minWidth: 64 }}>That's right</button>
             <button className="btn btn-secondary" disabled={busy} onClick={() => setChoosing(true)}
-                    style={{ minWidth: 64 }}>No</button>
+                    style={{ minWidth: 64 }}>Something else</button>
           </div>
         ) : (
           <button className="btn btn-ghost" disabled={busy} onClick={() => setChoosing(false)}
@@ -884,7 +888,7 @@ export default function Dashboard() {
       )}
       <NeedsYou questions={inbox.data ?? []} activities={activities.data ?? []} />
       <div style={{ display: "grid", gap: 16, alignItems: "start",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))" }}>
+                    gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))" }}>
         <Card icon="flow" title="Live data flow"
               action={<Link to="/methodology" style={{ fontSize: 12.5, color: "var(--text-dim)",
                             textDecoration: "none" }}>How it works →</Link>}>

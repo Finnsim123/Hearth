@@ -2549,6 +2549,9 @@ def build_api_router(deps: dict) -> APIRouter:
         ans = body.get("answer")
         if not ans:
             raise HTTPException(400, "missing 'answer'")
+        # a label nobody defined would teach the model an activity that isn't there
+        if ans not in {a.slug for a in repo.activities()}:
+            raise HTTPException(400, "unknown activity")
         q = repo.answer_question(question_id, ans)
         if q is None:
             raise HTTPException(404, "unknown question")

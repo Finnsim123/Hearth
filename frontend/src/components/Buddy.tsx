@@ -1,5 +1,6 @@
 /**
- * The ember buddy — a small character, top-right on every page, that narrates
+ * The ember buddy — a small character, bottom-right on every page (at the top it
+ * covered titles and buttons), that narrates
  * what Hearth is doing: importing history, building features, finding patterns,
  * training, then resting as "watching & predicting". Driven by GET /api/buddy
  * (one source of truth, shared with the dashboard). Collapses to just the orb
@@ -132,7 +133,7 @@ export default function Buddy() {
   );
 
   const wrap: React.CSSProperties = {
-    position: "fixed", top: isMobile ? 60 : 16, right: isMobile ? 12 : 18, zIndex: 25,
+    position: "fixed", bottom: isMobile ? 12 : 18, right: isMobile ? 12 : 18, zIndex: 25,
     maxWidth: isMobile ? "calc(100vw - 24px)" : 320,
   };
 

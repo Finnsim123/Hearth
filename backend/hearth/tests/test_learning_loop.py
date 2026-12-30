@@ -510,3 +510,12 @@ def test_a_year_of_features_is_read_in_slices(monkeypatch):
     assert all(b[0] == a[1] for a, b in zip(asked, asked[1:]))
     assert max(e - s for s, e in asked) <= timedelta(days=FEATURE_READ_DAYS)
     assert len(out) == len(asked) and out["new_missing"].iloc[0] == 1.0
+
+
+def test_inbox_refuses_an_activity_that_does_not_exist(api):
+    client, repo, tsdb = api
+    repo.save_activity(Activity(slug="cooking", name="Cooking"))
+    q = _question(repo)
+    assert client.post(f"/api/inbox/{q.id}/answer", json={"answer": "flying"}).status_code == 400
+    assert not tsdb.labels and repo.get_question(q.id).status == "open"
+    assert client.post(f"/api/inbox/{q.id}/answer", json={"answer": "cooking"}).status_code == 200

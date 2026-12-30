@@ -212,7 +212,7 @@ export default function Behaviour() {
                       display: "inline-flex", alignItems: "center", gap: 5 }}>
                       <span style={{ width: 0, height: 0, borderLeft: "4px solid transparent",
                         borderRight: "4px solid transparent", borderBottom: `7px solid ${colorOf(f.to)}` }} />
-                      {f.name} {new Date(f.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      {f.name} {new Date(f.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}
                     </span>
                   ))}
                 </div>

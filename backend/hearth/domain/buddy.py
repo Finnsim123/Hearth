@@ -172,7 +172,7 @@ def buddy_state(repo, tsdb) -> dict:
         elif code == 402:
             title, detail = "AI credits used up", "Top up your AI provider to restore smart sensor mapping (basic fallback is active)."
         elif code in (401, 403):
-            title, detail = "AI key was rejected", "Check the AI assistant key in Settings — sensor mapping is on the basic fallback."
+            title, detail = "AI key was rejected", "Only sorting new sensors uses it. Guessing and learning work without. Change or remove the key in Settings."
         elif code == 0 or (isinstance(code, int) and code >= 500):
             title, detail = "I can't reach the AI service", "The AI endpoint isn't responding — mapping is on the basic fallback. Check the URL/network, or try again later."
         else:
