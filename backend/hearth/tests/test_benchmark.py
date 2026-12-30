@@ -19,7 +19,7 @@ class Home(FakeRepo):
     def persons(self): return [Person(id="alice", name="Alice")]
     def bindings(self):
         return [Binding(entity_id=f"sensor.{n}", role=Role.MEDIA, name=n)
-                for n in ("console", "console_plug", "desk", "noise")]
+                for n in ("console", "console_plug", "tv_power", "desk", "noise")]
 
 
 @pytest.mark.parametrize("informative", [True, False])
@@ -31,15 +31,17 @@ def test_hidden_console_is_found_only_if_the_desk_knows(monkeypatch, informative
     r = np.random.default_rng(0)
     gaming = r.random(len(idx)) < .15
     X = pd.DataFrame({"console_playing": gaming.astype(float),
-                      "console_plug_w": gaming * 90.0, "mob_rooms_active": gaming * 1.0,
+                      "console_plug_w": gaming * 90.0, "tv_power_w": gaming * 60.0,
+                      "mob_rooms_active": gaming * 1.0,
                       "desk_frac": (gaming if informative else r.random(len(idx)) < .15)
                       + r.normal(0, .2, len(idx)),
                       "noise_mean": r.normal(0, 1, len(idx))}, index=idx)
     repo = Home()
     repo.set_setting("ha.entity_device", {"sensor.console": "d1", "sensor.console_plug": "d1"})
-    out = benchmark.run(FakeTsdb(X, active_feature_set_version(repo)), repo, jobs=1)
+    out = benchmark.run(FakeTsdb(X, active_feature_set_version(repo)), repo, jobs=1,
+                        hide=["tv_power", "unknown"])
     s = out["alice"]["sensors"]
-    assert s["hidden sensors"] == 2 and s["columns left"] == 2
+    assert s["hidden sensors"] == 3 and s["columns left"] == 2
     score = s["models"]["random forest (now)"]["score"]
     assert abs(s["models"]["clock only"]["score"] - .5) < .1
     if informative:

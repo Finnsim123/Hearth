@@ -1,6 +1,6 @@
 """How much can be recognised here, and what is missing? Read-only.
 
-    python -m hearth.tools.benchmark [--person alice] [--days 300] [--jobs 1]
+    python -m hearth.tools.benchmark [--person alice] [--days 300] [--jobs 1] [--hide a,b]
 
 Two questions, each answered on days the model has not seen:
 
@@ -280,7 +280,7 @@ def bench_answers(data, tz, jobs) -> dict:
     return out
 
 
-def bench_sensors(data, repo, tz, jobs) -> dict:
+def bench_sensors(data, repo, tz, jobs, hide=()) -> dict:
     X, labels, _, known, answered, presence, default = data
     names = sorted((b.name for b in repo.bindings()), key=len, reverse=True)
     told = {owner(f, names) for f in rule_features(repo.rules())} - {None}
@@ -289,7 +289,7 @@ def bench_sensors(data, repo, tz, jobs) -> dict:
     device = repo.get_setting("ha.entity_device") or {}
     where = {b.name: device.get(b.entity_id) for b in repo.bindings()}
     gone = {where.get(n) for n in told} - {None}
-    told |= {n for n, d in where.items() if d in gone}
+    told |= {n for n, d in where.items() if d in gone} | (set(hide) & set(names))
     at_home = presence != "away"
     y = labels.where(known, OTHER).replace({default: OTHER})
     use = at_home & ~answered
@@ -348,7 +348,7 @@ def bench_sensors(data, repo, tz, jobs) -> dict:
     return out
 
 
-def run(tsdb, repo, person=None, days=300, jobs=2) -> dict:
+def run(tsdb, repo, person=None, days=300, jobs=1, hide=()) -> dict:
     tz = repo.get_setting("timezone", "UTC") or "UTC"
     out = {}
     for p in repo.persons():
@@ -363,7 +363,7 @@ def run(tsdb, repo, person=None, days=300, jobs=2) -> dict:
                      "days": len(np.unique(X.index.tz_convert(tz).date)),
                      "at home": round(float((presence != "away").mean()), 2),
                      "answers": bench_answers(data, tz, jobs),
-                     "sensors": bench_sensors(data, repo, tz, jobs)}
+                     "sensors": bench_sensors(data, repo, tz, jobs, hide)}
     return out
 
 
@@ -372,6 +372,8 @@ def main() -> int:
     ap.add_argument("--person")
     ap.add_argument("--days", type=int, default=300)
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--hide", default="", help="more sensors that give an activity away, "
+                    "by name, separated by commas")
     a = ap.parse_args()
     warnings.filterwarnings("ignore")
     from ..adapters.app_db import AppDb
@@ -383,7 +385,8 @@ def main() -> int:
         print("InfluxDB is not connected", file=sys.stderr)
         return 1
     tsdb = InfluxStore(conn["url"], conn["options"].get("org", "hearth"), conn["token"])
-    print(json.dumps(run(tsdb, repo, a.person, a.days, a.jobs), indent=1, ensure_ascii=False))
+    print(json.dumps(run(tsdb, repo, a.person, a.days, a.jobs,
+                         [n.strip() for n in a.hide.split(",")]), indent=1, ensure_ascii=False))
     return 0
 
 
