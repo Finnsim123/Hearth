@@ -1261,7 +1261,7 @@ def build_api_router(deps: dict) -> APIRouter:
         if events is None:
             raise HTTPException(409, "Connect Home Assistant first")
         from ..domain.onboarding.device_watch import scan_new_nodes
-        return await scan_new_nodes(repo, events, deps.get("notifier"))
+        return await scan_new_nodes(repo, events)
 
     async def _decide_node(nid: str, decision: str) -> dict:
         """Shared core of the new-device answer — called by the Sensors page
@@ -2358,7 +2358,10 @@ def build_api_router(deps: dict) -> APIRouter:
 
     # ── feedback: notification action taps, forwarded by the HA integration ─
     @api.post("/feedback/action")
-    async def feedback_action(body: dict) -> dict:
+    async def _feedback_action(body: dict) -> dict:
+        return await feedback_action(body)
+
+    async def feedback_action(body: dict, push: bool = True) -> dict:
         """body: {"action": "HEARTH_<qid>_<idx|more>", "device": "..."} — sent by
         the Hearth integration's event-bus listener. No automations involved.
 
@@ -2409,7 +2412,7 @@ def build_api_router(deps: dict) -> APIRouter:
             child.created_at = _moment(q)      # the message names this moment
             notifier = deps.get("notifier")
             person = next((p for p in repo.persons() if p.id == q.person_id), None)
-            if notifier is not None and person is not None:
+            if push and notifier is not None and person is not None:
                 try:
                     await notifier.ask(child, person)
                 except Exception:
@@ -2433,6 +2436,42 @@ def build_api_router(deps: dict) -> APIRouter:
                                         source="notification", at=_moment(q),
                                         gold=q.ask_reason == "explore"))
         return {"ok": True, "answer": answer_slug}
+
+    # ── answer page: what a tap on a question opens (no login, one question) ─
+    def _answerable(qid: int, key: str):
+        from ..security import verify_answer_key
+        q = repo.get_question(qid) if verify_answer_key(qid, key) else None
+        if q is None:
+            raise HTTPException(404, "unknown question")
+        return q
+
+    @api.get("/answer/{qid}/{key}")
+    def answer_page(qid: int, key: str):
+        from ..domain.labeling.phrasing import (button_titles, clock,
+                                                is_home_question, option_universe)
+        from .answer_page import render
+        q = _answerable(qid, key)
+        activities = repo.activities()
+        if q.status not in ("open", "expired"):
+            return render("Thanks, that's noted.", [])
+        titles = button_titles(q.alternatives, activities,
+                               home_question=is_home_question(q.asked, q.alternatives))
+        buttons = [(str(i), t) for i, t in enumerate(titles)]
+        probs = q.probabilities or {q.predicted: q.confidence}
+        if [s for s in option_universe(probs, activities) if s not in set(q.asked)]:
+            buttons.append(("more", "Something else"))
+        at = clock(_moment(q), repo.get_setting("timezone", "UTC") or "UTC")
+        return render(f"What were you doing at {at}?", buttons, f"/api/answer/{qid}/{key}")
+
+    @api.post("/answer/{qid}/{key}/{choice}")
+    async def answer_page_choice(qid: int, key: str, choice: str):
+        from fastapi.responses import RedirectResponse
+
+        from ..security import answer_key
+        _answerable(qid, key)
+        out = await feedback_action({"action": f"HEARTH_{qid}_{choice}"}, push=False)
+        nxt = out.get("followup") or qid
+        return RedirectResponse(f"/api/answer/{nxt}/{answer_key(nxt)}", status_code=303)
 
     # ── journey (cold-start dashboard) ─────────────────────────────────────
     @api.get("/journey")

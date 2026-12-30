@@ -330,7 +330,7 @@ def build_scheduler(deps: dict) -> AsyncIOScheduler:
             async def _scan() -> None:
                 from .domain.onboarding.device_watch import scan_new_nodes
                 try:
-                    await scan_new_nodes(repo, events, deps.get("notifier"))
+                    await scan_new_nodes(repo, events)
                 except Exception:
                     log.exception("device scan failed")
 

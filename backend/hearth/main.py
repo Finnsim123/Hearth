@@ -206,7 +206,9 @@ def create_app() -> FastAPI:
 
         from fastapi.responses import JSONResponse
         path = request.url.path
-        if not path.startswith("/api/") or path in PUBLIC:
+        # /api/answer/<question>/<key> carries its own key, checked by the route
+        if (not path.startswith("/api/") or path in PUBLIC
+                or path.startswith("/api/answer/")):
             return await call_next(request)
         repo = deps["repo"]
         if path in SETUP_ONLY and repo.user_count() == 0:

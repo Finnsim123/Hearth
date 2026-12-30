@@ -473,3 +473,24 @@ def test_jobs_survive_a_busy_moment():
             sched.shutdown(wait=False)
     grace = asyncio.run(go())
     assert grace and min(grace) >= 60
+
+
+# ── a tap on the notification ──────────────────────────────────────────────
+def test_tap_opens_the_answers_without_login(api):
+    from hearth.security import answer_key
+    client, repo, tsdb = api
+    q = _question(repo)
+    url = f"/api/answer/{q.id}/{answer_key(q.id)}"
+    page = client.get(url)
+    assert page.status_code == 200 and "Cooking" in page.text and "Movie" in page.text
+    assert not tsdb.labels                              # looking is not answering
+    assert client.get(f"/api/answer/{q.id}/{answer_key(q.id + 1)}").status_code == 404
+    assert client.post(f"/api/answer/{q.id}/wrong/1").status_code == 404
+    done = client.post(f"{url}/1")
+    assert "noted" in done.text and [e.label for e in tsdb.labels] == ["movie"]
+
+
+@pytest.mark.asyncio
+async def test_new_devices_stay_off_the_phone():
+    from hearth.domain.onboarding import device_watch
+    assert not hasattr(device_watch, "_push")

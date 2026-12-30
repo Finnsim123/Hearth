@@ -2,8 +2,9 @@
 
 Daily (and on demand) we diff the live device registry against a stored snapshot. A
 genuinely new device that looks useful (not infra, has at least one keepable entity)
-raises an advisory + a Home Assistant push — "New device: Oral-B. Use it for
-predictions?". Answering yes binds its useful entities and retrains; no is remembered.
+raises an advisory inside Hearth: "New device: Oral-B. Use it for predictions?".
+Answering yes binds its useful entities and retrains; no is remembered. It never goes
+to the phone: there it buries the questions Hearth learns from.
 
 The first-ever scan only seeds the snapshot (no notifications), so existing homes aren't
 spammed with everything they already own.
@@ -19,8 +20,8 @@ SEEN_INT = "ha.integrations.seen"
 PENDING = "ha.pending_nodes"
 
 
-async def scan_new_nodes(repo, events, notifier=None) -> dict:
-    """Detect new useful devices → pending + advisory + push. Returns {"new": n}."""
+async def scan_new_nodes(repo, events) -> dict:
+    """Detect new useful devices → pending + advisory. Returns {"new": n}."""
     from .. import advisories
     from .. import events as ev_log
     from ..hierarchy import device_relevance, load_decisions, relevance_of
@@ -85,38 +86,4 @@ async def scan_new_nodes(repo, events, notifier=None) -> dict:
             severity="info", cta={"label": "Review", "href": "/sensors"})
         ev_log.record_event(repo, "new_device", f"New device seen: {c['name']}", c.get("detail", ""))
     repo.set_setting(PENDING, pending)
-    if added and notifier is not None:
-        await _push(repo, notifier, [c for c in fresh if c["id"] in {p["id"] for p in pending}])
     return {"new": added}
-
-
-async def _push(repo, notifier, candidates) -> None:
-    """One ACTIONABLE notification per new device (capped at 3 per scan): tap
-    "Use it" to bind its useful entities, "Not now" to remember the skip — no
-    need to open Hearth. Action ids HEARTH_DEV_<id>_yes|no ride the existing
-    integration tap-forward to /api/feedback/action; first tap wins (the decide
-    core is idempotent). The deep link still lands on /sensors for the full view."""
-    if not candidates:
-        return
-    base = (repo.get_setting("hearth_base_url", "") or "").rstrip("/")
-    try:
-        recipients = [p for p in repo.persons() if getattr(p, "notify_system", False)]
-        for c in candidates[:3]:
-            n_ent = len(c.get("entities") or [])
-            detail = c.get("detail") or ""
-            msg = (f"{detail + ' — ' if detail else ''}{n_ent} useful "
-                   f"sensor{'s' if n_ent != 1 else ''}. Use it for predictions?")
-            data = {
-                "actions": [
-                    {"action": f"HEARTH_DEV_{c['id']}_yes", "title": "✓ Use it"},
-                    {"action": f"HEARTH_DEV_{c['id']}_no", "title": "Not now"},
-                ],
-                "tag": f"hearth_dev_{c['id']}",
-                "persistent": False,
-            }
-            if base:
-                data["url"] = f"{base}/sensors"
-            for p in recipients:
-                await notifier.notify(p, f"New device: {c['name']}", msg, data)
-    except Exception:
-        log.exception("new-device push failed")

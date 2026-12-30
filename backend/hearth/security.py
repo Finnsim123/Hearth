@@ -85,6 +85,19 @@ def _get_fernet() -> Fernet:
     return _fernet
 
 
+# ── answer links ───────────────────────────────────────────────────────────
+def answer_key(question_id: int) -> str:
+    """The key in a question's answer link. It opens that one question and
+    nothing else, so a tap on the phone needs no login."""
+    from .config import settings
+    return hmac.new(settings.secret.encode(), f"hearth-answer:{question_id}".encode(),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def verify_answer_key(question_id: int, presented: str) -> bool:
+    return hmac.compare_digest(answer_key(question_id).encode(), presented.encode())
+
+
 def encrypt_secret(plain: str) -> str:
     return _get_fernet().encrypt(plain.encode()).decode()
 

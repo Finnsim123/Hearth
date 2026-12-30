@@ -6,7 +6,7 @@ ask():    dynamic actionable questions (phrasing engine). Action ids carry the
           returns the notification tag (ADR-6). The Hearth HA INTEGRATION
           listens for these on HA's event bus and forwards them to
           POST /api/feedback/action — zero automations, zero YAML.
-          Every notification also deep-links to /inbox?q=<qid>.
+          A tap on the notification opens /api/answer/<qid>/<key>.
 """
 from __future__ import annotations
 
@@ -160,11 +160,15 @@ class HaRestNotifier:
         actions = actions[:max(3, load_asking_policy(self.repo).max_buttons)]
 
         base = self.base_url or self.repo.get_setting("hearth_base_url", "") or ""
-        deep_link = f"{base.rstrip('/')}/inbox?q={question.id}"
+        # a tap opens the answers themselves, without a login; the buttons only
+        # show when the notification is held down (iPhone) or pulled open
+        from ..security import answer_key
+        deep_link = f"{base.rstrip('/')}/api/answer/{question.id}/{answer_key(question.id)}"
+        message = f"{message}\nTap or hold to answer."
         payload = {
             "title": "What are you up to?",
             "message": message,
-            "data": {"actions": actions, "url": deep_link,
+            "data": {"actions": actions, "url": deep_link, "clickAction": deep_link,
                      "tag": f"hearth_q_{question.id}", "persistent": False},
         }
         return await self._post_notify(person.notify_service, payload)
