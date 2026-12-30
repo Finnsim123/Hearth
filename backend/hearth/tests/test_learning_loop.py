@@ -460,3 +460,16 @@ def test_unreadable_model_hands_over_to_the_rules():
     repo = LiveRepo([])
     ts = FakeTsdb(row, active_feature_set_version(repo))
     assert predict_person("alice", ts, repo, Broken())[0].model_version == "rules-v0"
+
+
+def test_jobs_survive_a_busy_moment():
+    from hearth.scheduler import build_scheduler
+    sched = build_scheduler({"repo": HomeRepo(), "tsdb": None, "events": None})
+    async def go():
+        sched.start(paused=True)
+        try:
+            return [j.misfire_grace_time for j in sched.get_jobs()]
+        finally:
+            sched.shutdown(wait=False)
+    grace = asyncio.run(go())
+    assert grace and min(grace) >= 60

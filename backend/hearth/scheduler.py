@@ -27,7 +27,10 @@ log = logging.getLogger(__name__)
 
 def build_scheduler(deps: dict) -> AsyncIOScheduler:
     """deps: {'repo': AppRepo, 'tsdb': TimeSeriesStore|None, 'events': EventSource|None}"""
-    scheduler = AsyncIOScheduler(timezone="UTC")
+    # predictions hold the loop for a second or so; with APScheduler's default
+    # one second of grace, every job due at that same moment was skipped
+    scheduler = AsyncIOScheduler(
+        timezone="UTC", job_defaults={"misfire_grace_time": 300, "coalesce": True})
     repo, tsdb, events = deps.get("repo"), deps.get("tsdb"), deps.get("events")
 
     # ── governor: sense load, gate heavy jobs, alert on sustained pressure ──
