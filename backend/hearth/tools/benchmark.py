@@ -1,6 +1,6 @@
 """How much can be recognised here, and what is missing? Read-only.
 
-    python -m hearth.tools.benchmark [--person alice] [--days 300] [--jobs 2]
+    python -m hearth.tools.benchmark [--person alice] [--days 300] [--jobs 1]
 
 Two questions, each answered on days the model has not seen:
 
@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 OTHER = "something else"
+DERIVED = ("mob_", "dist_to_")
 CLOCK = ("hour_of_day", "day_of_week", "is_weekend", "part_of_day")
 
 
@@ -283,13 +284,19 @@ def bench_sensors(data, repo, tz, jobs) -> dict:
     X, labels, _, known, answered, presence, default = data
     names = sorted((b.name for b in repo.bindings()), key=len, reverse=True)
     told = {owner(f, names) for f in rule_features(repo.rules())} - {None}
+    # a second sensor of the same device gives the same thing away (its power
+    # next to its player), and so do the columns worked out from all rooms
+    device = repo.get_setting("ha.entity_device") or {}
+    where = {b.name: device.get(b.entity_id) for b in repo.bindings()}
+    gone = {where.get(n) for n in told} - {None}
+    told |= {n for n, d in where.items() if d in gone}
     at_home = presence != "away"
     y = labels.where(known, OTHER).replace({default: OTHER})
     use = at_home & ~answered
     counts = y[use].value_counts()
     few = [c for c in counts.index if counts[c] < 30]
     use = use & ~y.isin(few).to_numpy()
-    cols = [c for c in X.columns if owner(c, names) not in told and not c.startswith(CLOCK)
+    cols = [c for c in X.columns if owner(c, names) not in told and not c.startswith(CLOCK + DERIVED)
             and X[c].nunique() > 1]
     out = {"hidden sensors": len(told), "columns left": len(cols),
            "windows per activity": {str(k): int(v) for k, v in counts.items()}}
@@ -364,7 +371,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--person")
     ap.add_argument("--days", type=int, default=300)
-    ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
     warnings.filterwarnings("ignore")
     from ..adapters.app_db import AppDb
