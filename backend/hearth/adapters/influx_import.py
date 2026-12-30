@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 
 from ..domain.schemas import Binding, EntityState
-from .influx_store import InfluxStore
+from .influx_store import NUMERIC_ROLES, InfluxStore
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +104,11 @@ from(bucket: "{source_bucket}")
                 continue
             if df.empty:
                 continue
+            # HA writes a change twice: the word ("playing") and, where it can,
+            # a number (1.0). A sensor read as text needs the word; mixed, the
+            # number lands last and hides it.
+            if b.role not in NUMERIC_ROLES and (df["_field"] == "state").any():
+                df = df[df["_field"] == "state"]
             states = [EntityState(entity_id=b.entity_id, state=v,
                                   ts=pd.to_datetime(t, utc=True).to_pydatetime())
                       for t, v in zip(df["_time"], df["_value"])]

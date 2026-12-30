@@ -60,6 +60,12 @@ def coerce_value(binding: Binding, state) -> tuple[str, float | str | None]:
     """-> (field_name 'num'|'str', value). None = unrecordable (unknown/unavailable)."""
     if state is None or state in ("unknown", "unavailable", ""):
         return ("num" if binding.role in NUMERIC_ROLES else "str"), None
+    if binding.role == Role.PERSON:
+        # only home or not: the name of the place someone else is at is never
+        # used, so it isn't stored either ("1.0" is how HA's InfluxDB
+        # integration writes "home" as a number)
+        at_home = str(state).strip().lower() in {"home", "1", "1.0", "on", "true"}
+        return "str", "home" if at_home else "not_home"
     if binding.role in NUMERIC_ROLES:
         if isinstance(state, (int, float)):
             return "num", float(state)
