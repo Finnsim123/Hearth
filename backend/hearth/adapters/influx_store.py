@@ -304,12 +304,14 @@ class InfluxStore:
 
         series: dict[str, pd.Series] = {}
         for b_start, group in groups.items():
-            meas_set = "[" + ", ".join(f'"raw_{_flux_tag(b.name)}"' for b in group) + "]"
+            # plain comparisons, not contains(): only these are answered from the
+            # index, contains() makes InfluxDB load every series in the range
+            wanted = " or ".join(f'r._measurement == "raw_{_flux_tag(b.name)}"' for b in group)
             flux = f'''
 from(bucket: "{RAW_BUCKET}")
   |> range(start: {b_start.isoformat()}, stop: {end.isoformat()})
-  |> filter(fn: (r) => contains(value: r._measurement, set: {meas_set})
-                       and (r._field == "num" or r._field == "str"))
+  |> filter(fn: (r) => {wanted})
+  |> filter(fn: (r) => r._field == "num" or r._field == "str")
   |> aggregateWindow(every: {freq}, fn: last, createEmpty: false)
   |> keep(columns: ["_time", "_value", "_measurement"])
 '''

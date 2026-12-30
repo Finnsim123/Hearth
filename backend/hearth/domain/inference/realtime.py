@@ -32,7 +32,7 @@ from .smoothing import previous_run, smooth, transition_filter
 
 log = logging.getLogger(__name__)
 
-DEBOUNCE_S = 3.0      # coalesce a burst of sensor events into one prediction
+DEBOUNCE_S = 10.0     # every prediction costs database reads; coalesce a burst of sensor events into one prediction
 SAFETY_S = 60.0       # also re-predict at least this often, even with no events
 
 

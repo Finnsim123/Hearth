@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 # Import in time slices so a multi-year backfill never holds a whole entity's
 # series in memory at once — bounds peak RAM regardless of how far back history
 # goes (5 years × 248 sensors is fine, one month at a time).
-CHUNK_DAYS = 30
+CHUNK_DAYS = 7
 
 
 def retention_floor(repo, end: datetime) -> datetime:

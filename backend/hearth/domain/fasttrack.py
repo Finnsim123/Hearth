@@ -16,7 +16,8 @@ from datetime import datetime, timedelta, timezone
 log = logging.getLogger(__name__)
 
 FALLBACK_DAYS = 90          # used only if the earliest-time probe fails
-FEATURE_CHUNK_DAYS = 90     # build features one slice at a time (bounds memory on
+FEATURE_CHUNK_DAYS = 3      # build features one slice at a time (bounds memory, here
+                            # AND in InfluxDB, which may be small, on
                             # multi-year backfills — a 5-y 1-min resample at once
                             # would never fit in RAM)
 
