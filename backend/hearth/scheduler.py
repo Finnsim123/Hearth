@@ -397,6 +397,16 @@ def build_scheduler(deps: dict) -> AsyncIOScheduler:
             except Exception:
                 log.exception("llm credit watch failed")
 
+        async def _issue_watch() -> None:
+            # database down, nothing saved, training broken: say so on the phone
+            from .domain.issue_notify import push_lasting_issues
+            try:
+                await push_lasting_issues(repo, deps["notifier"])
+            except Exception:
+                log.exception("issue watch failed")
+
+        scheduler.add_job(_issue_watch, "interval", minutes=5,
+                          id="issue_watch", max_instances=1, coalesce=True)
         scheduler.add_job(_llm_credit_watch, "interval", minutes=15,
                           id="llm_credit_watch", max_instances=1, coalesce=True)
 

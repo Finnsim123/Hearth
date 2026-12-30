@@ -15,6 +15,7 @@ from typing import AsyncIterator
 import aiohttp
 
 from ..domain.schemas import EntityState
+from . import ha_gate
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ class HaWebSocketSource:
         return self._id
 
     async def _authed_ws(self, session: aiohttp.ClientSession, conn: dict):
+        ha_gate.check(conn)
         url = conn["url"].rstrip("/") + "/api/websocket"
         ws = await session.ws_connect(url, heartbeat=30)
         msg = await ws.receive_json()                      # auth_required
@@ -52,7 +54,10 @@ class HaWebSocketSource:
             msg = await ws.receive_json()
         if msg.get("type") != "auth_ok":
             await ws.close()
-            raise RuntimeError("HA auth failed")
+            if msg.get("type") == "auth_invalid":
+                ha_gate.refused(conn)
+            raise ha_gate.HaRefused("HA auth failed")
+        ha_gate.accepted(conn)
         return ws
 
     async def _command(self, ws, payload: dict, timeout: float = 30.0) -> dict:
@@ -106,7 +111,13 @@ class HaWebSocketSource:
             except Exception as exc:
                 fails += 1
                 log.warning("HA WS disconnected (%s) — retry in %.0fs", exc, backoff)
-                if fails >= 2:          # not a one-off blip → tell the user
+                if isinstance(exc, ha_gate.HaRefused):
+                    record_issue(self.repo, "ha_unreachable",
+                                 "Home Assistant refuses my key",
+                                 "I've stopped trying, so it doesn't block this address. "
+                                 "Give me a new access token in Settings.",
+                                 cta={"label": "Settings", "href": "/settings"})
+                elif fails >= 2:        # not a one-off blip → tell the user
                     record_issue(self.repo, "ha_unreachable",
                                  "I can't reach Home Assistant",
                                  "Lost the connection and I'm retrying. Check Home Assistant "
@@ -131,12 +142,13 @@ class HaWebSocketSource:
         url = f"{base}/api/history/period/{quote(start.isoformat())}"
         params = {"end_time": end.isoformat(), "filter_entity_id": ",".join(entity_ids),
                   "minimal_response": "", "no_attributes": ""}
+        ha_gate.check(conn)
         headers = {"Authorization": f"Bearer {conn['token']}"}
         out: list[EntityState] = []
         async with aiohttp.ClientSession() as session:
             async with session.get(url, params=params, headers=headers,
                                     timeout=aiohttp.ClientTimeout(60)) as r:
-                r.raise_for_status()
+                ha_gate.verify(conn, r)
                 for entity_series in await r.json():
                     eid = entity_series[0].get("entity_id") if entity_series else None
                     for item in entity_series:

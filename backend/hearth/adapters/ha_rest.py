@@ -20,6 +20,7 @@ from ..domain.labeling.phrasing import (button_titles, clock, followup_message,
                                          home_question_message, is_home_question,
                                          option_universe, root_options)
 from ..domain.schemas import Person, Question
+from . import ha_gate
 
 log = logging.getLogger(__name__)
 
@@ -34,11 +35,12 @@ async def ha_entity_state(repo, entity_id: str) -> str | None:
         return None
     url = f"{conn['url'].rstrip('/')}/api/states/{entity_id}"
     try:
+        ha_gate.check(conn)
         async with aiohttp.ClientSession() as session:
             async with session.get(url,
                                    headers={"Authorization": f"Bearer {conn['token']}"},
                                    timeout=aiohttp.ClientTimeout(10)) as r:
-                r.raise_for_status()
+                ha_gate.verify(conn, r)
                 return str((await r.json()).get("state"))
     except Exception as exc:
         log.debug("state read for %s failed: %s", entity_id, exc)
@@ -80,11 +82,12 @@ class HaRestNotifier:
             return False
         url = f"{conn['url'].rstrip('/')}/api/services/notify/{service}"
         try:
+            ha_gate.check(conn)
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=payload,
                                         headers={"Authorization": f"Bearer {conn['token']}"},
                                         timeout=aiohttp.ClientTimeout(10)) as r:
-                    r.raise_for_status()
+                    ha_gate.verify(conn, r)
             return True
         except Exception as exc:
             log.warning("notify %s failed: %s", service, exc)
@@ -98,11 +101,12 @@ class HaRestNotifier:
             return False
         url = f"{conn['url'].rstrip('/')}/api/events/{event_type}"
         try:
+            ha_gate.check(conn)
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=data,
                                         headers={"Authorization": f"Bearer {conn['token']}"},
                                         timeout=aiohttp.ClientTimeout(10)) as r:
-                    r.raise_for_status()
+                    ha_gate.verify(conn, r)
             return True
         except Exception as exc:
             log.warning("fire_event %s failed: %s", event_type, exc)
