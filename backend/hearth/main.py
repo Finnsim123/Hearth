@@ -49,7 +49,8 @@ def build_deps() -> dict:
                 log.warning("could not apply retention=%sd to existing buckets", days)
             deps["tsdb"] = tsdb
         else:
-            log.warning("InfluxDB configured but unreachable — pipeline paused")
+            log.warning("InfluxDB configured but unreachable — retrying in the background")
+            deps["tsdb_waiting"] = tsdb
 
     if repo.get_connection("ha"):
         from .adapters.ha_rest import HaRestNotifier
@@ -63,6 +64,31 @@ def build_deps() -> dict:
         from .adapters.mqtt_publisher import MqttPublisher
         deps["publisher"] = MqttPublisher(repo)
     return deps
+
+
+TSDB_RETRY_S = 30.0
+
+
+async def wait_for_tsdb(tsdb, restart, interval: float = TSDB_RETRY_S) -> None:
+    """InfluxDB was down when Hearth started (after a power cut both boot at the
+    same time). Every job is wired to the store at startup, so once it answers,
+    restart cleanly; Docker brings Hearth right back. Before this, Hearth sat
+    idle until somebody noticed."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if await asyncio.to_thread(tsdb.ping):
+                break
+        except Exception:
+            log.debug("InfluxDB still unreachable", exc_info=True)
+    log.warning("InfluxDB is reachable again — restarting to connect to it")
+    restart()
+
+
+def _restart_process() -> None:
+    import os
+    if os.getenv("HEARTH_NO_RESTART") != "1":
+        os._exit(0)
 
 
 def create_app() -> FastAPI:
@@ -107,6 +133,9 @@ def create_app() -> FastAPI:
             app.state.realtime_task = asyncio.create_task(deps["realtime_coro"]())
         if deps.get("registry_coro"):        # event-driven new-device detection
             app.state.registry_task = asyncio.create_task(deps["registry_coro"]())
+        if deps.get("tsdb_waiting") is not None:
+            app.state.tsdb_task = asyncio.create_task(
+                wait_for_tsdb(deps["tsdb_waiting"], _restart_process))
         repo = deps["repo"]
         if repo.get_setting("seed.pending") or repo.get_setting("fasttrack.pending"):
             async def _seed_then_fasttrack() -> None:

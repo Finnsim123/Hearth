@@ -5,6 +5,8 @@ windows OR wins once with a big margin. Raw and smoothed are both stored.
 """
 from __future__ import annotations
 
+from datetime import timezone
+
 from ..schemas import Prediction
 
 
@@ -95,6 +97,8 @@ def learn_transitions_by_daypart(labels, tz: str = "UTC") -> dict:
 # the empirical hazard (P(run ends now | lasted d)) from the household's OWN
 # completed runs, and rescale the off-diagonal proportionally.
 
+STEP_S = 1800       # one transition step
+STEP_TOL_S = 150    # half a live stride: the row nearest to one step ago
 MAX_RUN = 48        # run-length cap: 24 h of 30-min windows
 MIN_RUNS = 5        # completed runs needed before a hazard is trusted
 HAZARD_ALPHA = 1.0  # Laplace smoothing on the hazard estimate
@@ -154,6 +158,30 @@ def duration_adjusted_row(mat_row: dict, prev_state: str, hazard: float) -> dict
     out = {c: (1.0 - stay) * v / off_total for c, v in off.items()}
     out[prev_state] = stay
     return out
+
+
+def previous_run(history: list[Prediction], ts) -> tuple[str | None, int]:
+    """(coarse state one step before `ts`, how many steps it has held).
+
+    A step is 30 minutes, because that is what the transitions and durations are
+    learned in. Live windows start every 5 minutes, so the previous STEP is not
+    the previous ROW: it is the prediction from about 30 minutes earlier."""
+    def secs(t) -> float:
+        return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+
+    rows = [(secs(p.window_ts), p.parent or p.predicted) for p in history]
+    at = lambda want: min((r for r in rows if abs(r[0] - want) <= STEP_TOL_S),
+                          key=lambda r: abs(r[0] - want), default=None)
+    cur = at(secs(ts) - STEP_S)
+    if cur is None:
+        return None, 0
+    state, run = cur[1], 1
+    while run < MAX_RUN:
+        cur = at(cur[0] - STEP_S)
+        if cur is None or cur[1] != state:
+            break
+        run += 1
+    return state, run
 
 
 def _is_daypart(trans: dict) -> bool:

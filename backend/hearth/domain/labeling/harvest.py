@@ -72,6 +72,11 @@ def _covered(run: dict, labels: list) -> bool:
     return any(run["start"] <= lab.window_ts <= run["end"] for lab in labels)
 
 
+def _known(run: dict) -> bool:
+    return run["label"] == "away" or \
+        _mid_row(run).get("model_version") == "fact-v0"
+
+
 def _mid_row(run: dict) -> dict:
     return run["rows"][len(run["rows"]) // 2]
 
@@ -90,6 +95,8 @@ def pick_recaps(preds: list[dict], labels: list,
     for i, run in enumerate(runs):
         if run["minutes"] < MIN_RUN_MIN:
             continue
+        if _known(run):
+            continue                      # out, or known from a sensor: no question
         if _covered(run, labels):
             continue
         mid_ts = datetime.fromisoformat(_mid_row(run)["time"])
@@ -118,7 +125,9 @@ async def run_harvest(repo, tsdb, notifier=None) -> dict:
     recap questions. One summary push per person (mute- and consent-gated by
     the notifier); the questions themselves are inbox-only."""
     from ..controls import questions_disabled
-    from .phrasing import root_options
+    from ..features.presence import presence_columns
+    from .active import _silent_slugs, load_asking_policy
+    from .phrasing import home_options, root_options
 
     now = datetime.now(timezone.utc)
     start, end = _day_bounds_utc(repo, now)
@@ -147,16 +156,29 @@ async def run_harvest(repo, tsdb, notifier=None) -> dict:
             activities = repo.activities()
         except Exception:
             activities = []
+        silent = _silent_slugs(repo)
+        try:
+            tracked = bool(presence_columns(repo.bindings(), person.id))
+        except Exception:
+            tracked = False
         for pick in picks:
             run, mid = pick["run"], _mid_row(pick["run"])
             probs = mid.get("probs") or {run["label"]: run["mean_conf"]}
-            _msg, alternatives, _more = root_options(
-                probs, activities, datetime.fromisoformat(mid["time"]))
+            excluded: list[str] = []
+            alternatives: list[str] = []
+            if tracked and run["label"] not in silent:
+                # not "away" (skipped above), so they were home: ask what they did
+                alternatives, excluded = home_options(
+                    probs, activities, silent, load_asking_policy(repo).max_buttons)
+            if len(alternatives) < 2:
+                excluded = []
+                _msg, alternatives, _more = root_options(
+                    probs, activities, datetime.fromisoformat(mid["time"]))
             q = Question(person_id=person.id,
                          window_ts=datetime.fromisoformat(mid["time"]),
                          predicted=run["label"], confidence=run["mean_conf"],
                          alternatives=alternatives or [run["label"]],
-                         asked=list(alternatives or [run["label"]]),
+                         asked=excluded + list(alternatives or [run["label"]]),
                          probabilities=probs, ask_reason=pick["reason"],
                          channel="inbox")
             repo.save_question(q)

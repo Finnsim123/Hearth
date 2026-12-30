@@ -148,9 +148,9 @@ class RandomForestEstimator(_SklearnEstimator):
     """Implements domain.ports.Estimator. The known-good tabular default."""
 
     def __init__(self, **params):
-        self.params = {**DEFAULT_PARAMS, **params}
+        self.params = {**DEFAULT_PARAMS, "class_weight": "balanced", **params}
         super().__init__(RandomForestClassifier(
-            **self.params, class_weight="balanced", random_state=42, n_jobs=-1))
+            **self.params, random_state=42, n_jobs=-1))
 
     def explain(self, X: pd.DataFrame) -> pd.DataFrame:
         return _tree_shap(self, X)

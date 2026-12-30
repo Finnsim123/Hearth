@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timezone
 
 import aiohttp
 
-from ..domain.labeling.phrasing import (button_titles, followup_message,
+from ..domain.labeling.phrasing import (button_titles, clock, followup_message,
+                                         home_question_message, is_home_question,
                                          option_universe, root_options)
 from ..domain.schemas import Person, Question
 
@@ -122,18 +124,27 @@ class HaRestNotifier:
             return False
         activities = self.repo.activities()
         probs = question.probabilities or {question.predicted: question.confidence}
+        home_q = is_home_question(question.asked, question.alternatives)
         # message: a follow-up reads "was it one of these instead?"; a root
         # question reads in its uncertainty mode (confident / toss-up / unsure).
         if question.parent_id:
             message = followup_message(question.window_ts)
+        elif home_q:
+            message = home_question_message(question.window_ts)
         else:
             message, _opts, _more = root_options(probs, activities, question.window_ts)
-        titles = button_titles(question.alternatives, activities)
+        # say which moment it is about, so an answer given later is still right
+        tz = self.repo.get_setting("timezone", "UTC") or "UTC"
+        asked_at = question.created_at or datetime.now(timezone.utc)
+        if asked_at.tzinfo is None:
+            asked_at = asked_at.replace(tzinfo=timezone.utc)
+        message = f"{message} ({clock(asked_at, tz)})"
+        titles = button_titles(question.alternatives, activities, home_question=home_q)
 
         # Confident single-option question = Yes / No. Otherwise list the options
         # and add "Other". The escape (No/Other) opens the next batch; only show
         # it while candidates remain unshown.
-        confident = len(question.alternatives) == 1
+        confident = len(question.alternatives) == 1 and not home_q
         if confident:
             actions = [{"action": f"HEARTH_{question.id}_0", "title": "✓ Yes"}]
             escape_title = "No"
@@ -145,7 +156,8 @@ class HaRestNotifier:
                      if s not in set(question.asked)]
         if remaining:
             actions.append({"action": f"HEARTH_{question.id}_more", "title": escape_title})
-        actions = actions[:3]
+        from ..domain.labeling.active import load_asking_policy
+        actions = actions[:max(3, load_asking_policy(self.repo).max_buttons)]
 
         base = self.base_url or self.repo.get_setting("hearth_base_url", "") or ""
         deep_link = f"{base.rstrip('/')}/inbox?q={question.id}"

@@ -211,6 +211,11 @@ class LabelEvent(BaseModel):
                         # of the home's life, not an uncertainty-sampled hard case.
                         # The honest headline metric is measured on gold only
                         # (audit F1): uncertainty asks bias accuracy pessimistically.
+    at: datetime | None = None  # the MOMENT the label is about ("what are you doing
+                        # now?"). Set for answers to questions: the merge then labels
+                        # the windows that contain that moment. None = the label is
+                        # about the whole 30-min grid slot of window_ts (bulk ranges,
+                        # overrides, answers stored before this field existed).
 
 
 class Prediction(BaseModel):

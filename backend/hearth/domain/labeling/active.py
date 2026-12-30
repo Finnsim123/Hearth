@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ..schemas import Person, Prediction, Question
+from .phrasing import AWAY, HOME, MAX_BUTTONS, home_options
 from .phrasing import root_options as phrase_question_options
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ class AskingPolicy:
     cooldown_min: int = COOLDOWN_MIN
     repeat_min: int = REPEAT_MIN
     expire_hours: int = EXPIRE_HOURS
+    max_buttons: int = MAX_BUTTONS   # answers per notification (iPhone up to 10)
 
 
 def load_asking_policy(repo) -> AskingPolicy:
@@ -93,12 +95,26 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def maybe_ask(pred: Prediction, person: Person, repo, notifier) -> Question | None:
+def _silent_slugs(repo) -> set[str]:
+    try:
+        return {a.slug for a in repo.activities() if _is_silent(a.slug, repo)}
+    except Exception:
+        return set()
+
+
+async def maybe_ask(pred: Prediction, person: Person, repo, notifier,
+                    presence: str | None = None) -> Question | None:
+    """`presence` is what the person's tracker says: "home", "away", "unknown", or
+    None when they have no tracker. Home or away is never a question when a
+    tracker can tell; what they are DOING at home is."""
     now = _utcnow()
     tz = repo.get_setting("timezone", "UTC") or "UTC"
     from ..controls import questions_disabled
     if questions_disabled(repo, person.id):           # the two-way "questions" switch is OFF
         return None
+    if pred.model_version == "fact-v0" or pred.predicted == AWAY and presence \
+            or presence in (AWAY, "unknown"):
+        return None                                   # known, or nothing to ask about
     pol = load_asking_policy(repo)
 
     # margin sampling (active-learning standard): ask when the top two
@@ -106,6 +122,15 @@ async def maybe_ask(pred: Prediction, person: Person, repo, notifier) -> Questio
     ranked_p = sorted(pred.probabilities.values(), reverse=True)
     margin = (ranked_p[0] - ranked_p[1]) if len(ranked_p) > 1 else 1.0
     uncertain = pred.confidence < pol.ask_threshold or margin < pol.margin_threshold
+    if presence == "home" and pred.predicted == HOME and not pred.parent:
+        # sure they're home, but no idea about the activity: no activity has been
+        # learned yet, so its probabilities aren't even in the running
+        from .taxonomy import children_of
+        try:
+            children = children_of(HOME, repo.activities())
+        except Exception:
+            children = []
+        uncertain = uncertain or bool(children) and not set(children) & set(pred.probabilities)
     explore = random.random() < pol.epsilon
     if not (uncertain or explore):
         return None
@@ -135,16 +160,24 @@ async def maybe_ask(pred: Prediction, person: Person, repo, notifier) -> Questio
         activities = repo.activities()
     except Exception:
         activities = []
-    _msg, alternatives, _more = phrase_question_options(
-        pred.probabilities or {pred.predicted: pred.confidence}, activities, pred.window_ts)
-    alternatives = alternatives or [pred.predicted]
+    probs = pred.probabilities or {pred.predicted: pred.confidence}
+    excluded: list[str] = []
+    alternatives: list[str] = []
+    if presence == "home" and not silent:
+        alternatives, excluded = home_options(probs, activities, _silent_slugs(repo),
+                                              pol.max_buttons)
+        if len(alternatives) < 2:                     # only "home": nothing to choose
+            alternatives, excluded = [], []
+    if not alternatives:
+        _msg, alternatives, _more = phrase_question_options(probs, activities, pred.window_ts)
+        alternatives = alternatives or [pred.predicted]
     # gold (unbiased) eval labels come from PURE exploration only: a window we
     # asked about *despite* being confident/decisive. An explore roll that
     # coincides with an uncertain window is still a hard case, so it's not gold.
     ask_reason = "explore" if (explore and not uncertain) else "uncertain"
     q = Question(person_id=person.id, window_ts=pred.window_ts,
                  predicted=pred.predicted, confidence=pred.confidence,
-                 alternatives=alternatives, asked=list(alternatives),
+                 alternatives=alternatives, asked=excluded + list(alternatives),
                  probabilities=pred.probabilities, ask_reason=ask_reason,
                  channel="notification" if (person.has_device and not silent) else "inbox")
     q = repo.save_question(q)

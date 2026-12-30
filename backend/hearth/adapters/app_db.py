@@ -564,14 +564,18 @@ class AppDb:
         leaves the inbox but isn't a real answer, so no label is written."""
         with Session(self.engine) as s:
             r = s.get(QuestionRow, question_id)
-            if r and r.status == "open":
+            if r and r.status in ("open", "expired"):
                 r.status = "superseded"
                 s.commit()
 
     def questions_since(self, person: str, since: datetime) -> int:
+        """Questions pushed to the phone. Inbox-only ones and the follow-ups a
+        person asked for themselves (No/Other) don't use up the daily budget."""
         with Session(self.engine) as s:
             return int(s.scalar(select(func.count()).select_from(QuestionRow).where(
                 QuestionRow.person_id == person,
+                QuestionRow.channel == "notification",
+                QuestionRow.parent_id.is_(None),
                 QuestionRow.created_at >= since)) or 0)
 
     def last_question(self, person: str) -> Question | None:

@@ -592,8 +592,9 @@ def build_api_router(deps: dict) -> APIRouter:
         "cooldown_min": (0.0, 720.0),
         "repeat_min": (0.0, 1440.0),
         "expire_hours": (1.0, 168.0),
+        "max_buttons": (3.0, 10.0),
     }
-    _ASK_INT = {"cooldown_min", "repeat_min", "expire_hours"}
+    _ASK_INT = {"cooldown_min", "repeat_min", "expire_hours", "max_buttons"}
 
     @api.get("/settings/asking-policy")
     def get_asking_policy() -> dict:
@@ -2343,6 +2344,18 @@ def build_api_router(deps: dict) -> APIRouter:
         repo.revoke_api_token(token_id)
         return {"ok": True}
 
+    def _moment(q):
+        """The moment a question was about. A follow-up (after No/Other) is about
+        the same moment as the question that started it."""
+        from ..domain.labeling.merge import answer_moment
+        root, hops = q, 0
+        while root.parent_id and hops < 20:
+            parent = repo.get_question(root.parent_id)
+            if parent is None:
+                break
+            root, hops = parent, hops + 1
+        return answer_moment(root.window_ts, root.created_at)
+
     # ── feedback: notification action taps, forwarded by the HA integration ─
     @api.post("/feedback/action")
     async def feedback_action(body: dict) -> dict:
@@ -2371,7 +2384,9 @@ def build_api_router(deps: dict) -> APIRouter:
         q = repo.get_question(qid)
         if q is None:
             raise HTTPException(404, "unknown question")
-        if q.status != "open":
+        # "expired" only means it left the inbox. The notification can still be on
+        # the phone and says which moment it is about: a late answer is an answer.
+        if q.status not in ("open", "expired"):
             return {"ok": True, "note": "already answered"}
 
         # ── escape: "No" / "Other" → send the next batch as a follow-up ──────
@@ -2380,7 +2395,9 @@ def build_api_router(deps: dict) -> APIRouter:
             from ..domain.schemas import Question
             activities = repo.activities()
             probs = q.probabilities or {q.predicted: q.confidence}
-            batch, _has_more = next_batch(probs, activities, q.asked)
+            from ..domain.labeling.active import load_asking_policy
+            batch, _has_more = next_batch(probs, activities, q.asked,
+                                          load_asking_policy(repo).max_buttons)
             repo.supersede_question(qid)
             if not batch:
                 return {"ok": True, "note": "no further options"}
@@ -2389,6 +2406,7 @@ def build_api_router(deps: dict) -> APIRouter:
                 confidence=q.confidence, probabilities=probs, alternatives=batch,
                 asked=list(q.asked) + batch, parent_id=qid, channel=q.channel,
                 ask_reason=q.ask_reason))  # follow-up keeps the parent's gold status
+            child.created_at = _moment(q)      # the message names this moment
             notifier = deps.get("notifier")
             person = next((p for p in repo.persons() if p.id == q.person_id), None)
             if notifier is not None and person is not None:
@@ -2412,7 +2430,7 @@ def build_api_router(deps: dict) -> APIRouter:
             from ..domain.schemas import LabelEvent, Provenance
             tsdb.write_label(LabelEvent(person_id=q.person_id, window_ts=q.window_ts,
                                         label=answer_slug, provenance=Provenance.CONFIRMED,
-                                        source="notification",
+                                        source="notification", at=_moment(q),
                                         gold=q.ask_reason == "explore"))
         return {"ok": True, "answer": answer_slug}
 
@@ -2484,7 +2502,8 @@ def build_api_router(deps: dict) -> APIRouter:
     # ── inbox (dashboard "needs you" preview + Inbox page) ────────────────
     @api.get("/inbox")
     def inbox(person: str | None = None) -> list:
-        return repo.open_questions(person)
+        return [{**q.model_dump(mode="json"), "moment": _moment(q).isoformat()}
+                for q in repo.open_questions(person)]
 
     @api.post("/inbox/{question_id}/answer")
     def answer(question_id: int, body: dict) -> dict:
@@ -2499,7 +2518,7 @@ def build_api_router(deps: dict) -> APIRouter:
             from ..domain.schemas import LabelEvent, Provenance
             tsdb.write_label(LabelEvent(person_id=q.person_id, window_ts=q.window_ts,
                                         label=ans, provenance=Provenance.CONFIRMED,
-                                        source="inbox", gold=q.ask_reason == "explore"))
+                                        source="inbox", at=_moment(q), gold=q.ask_reason == "explore"))
         return {"ok": True}
 
     # ── in-app updates (host updater writes status; we write the trigger) ──

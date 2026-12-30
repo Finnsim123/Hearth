@@ -50,7 +50,11 @@ _FOLLOWUP = [
 
 CONFIDENT_GAP = 0.25   # p1 - p2 above this -> confident mode
 TOSS_UP_GAP = 0.15     # p1 - p2 below this (and p1 sane) -> toss-up mode
-MAX_BUTTONS = 3        # HA actionable notifications reliably show ~3 actions
+MAX_BUTTONS = 3        # Android shows 3 actions; iPhones about 10. Households on
+                       # iPhones raise it with the asking policy's max_buttons.
+
+
+AWAY, HOME = "away", "home"
 
 
 def verb_phrase(slug: str, activities: list[Activity]) -> str:
@@ -131,28 +135,75 @@ def root_options(
     return msg, opts, len(universe) > len(opts)
 
 
+_HOME_QUESTION = [
+    "What are you doing right now?",
+    "What are you up to at the moment?",
+    "What's happening at home right now?",
+]
+
+
+def home_options(
+    probabilities: dict[str, float], activities: list[Activity], silent: set[str],
+    max_buttons: int = MAX_BUTTONS,
+) -> tuple[list[str], list[str]]:
+    """The person is known to be home, so ask what they are DOING: activities as
+    buttons, best guess first, plain "home" last. Returns (options, excluded);
+    `excluded` (away, sleeping) is stored with the question as already shown, so
+    no follow-up ever offers it either."""
+    excluded = [s for s in option_universe(probabilities, activities)
+                if s == AWAY or s in silent]
+    if AWAY not in excluded:
+        excluded.append(AWAY)
+    return next_batch(probabilities, activities, excluded, max_buttons)[0], excluded
+
+
+def home_question_message(window_ts: datetime) -> str:
+    return _pick(_HOME_QUESTION, window_ts)
+
+
+def is_home_question(asked: list[str], alternatives: list[str]) -> bool:
+    """home_options marks its questions by excluding "away" up front."""
+    return AWAY in asked and AWAY not in alternatives
+
+
+def clock(moment: datetime, tz: str) -> str:
+    """The moment a question is about, in the household's time: "14:35"."""
+    from zoneinfo import ZoneInfo
+    try:
+        return moment.astimezone(ZoneInfo(tz)).strftime("%H:%M")
+    except Exception:
+        return moment.strftime("%H:%M")
+
+
 def next_batch(
     probabilities: dict[str, float], activities: list[Activity], asked: list[str],
+    max_buttons: int = MAX_BUTTONS,
 ) -> tuple[list[str], bool]:
     """Follow-up: the next options to offer, excluding everything already shown.
     Returns (batch, has_more). Leaves room for an 'Other' escape unless this
     batch finishes the list."""
     remaining = [s for s in option_universe(probabilities, activities) if s not in set(asked)]
-    if len(remaining) <= MAX_BUTTONS:
+    if AWAY in asked and HOME in remaining:     # home question: "just home" comes last
+        remaining = [s for s in remaining if s != HOME] + [HOME]
+    if len(remaining) <= max_buttons:
         return remaining, False                 # final batch — force a pick, no escape
-    return remaining[:MAX_BUTTONS - 1], True     # leave a slot for "Other"
+    return remaining[:max_buttons - 1], True     # leave a slot for "Other"
 
 
 def followup_message(window_ts: datetime) -> str:
     return _pick(_FOLLOWUP, window_ts)
 
 
-def button_titles(option_slugs: list[str], activities: list[Activity]) -> list[str]:
+def button_titles(option_slugs: list[str], activities: list[Activity],
+                  home_question: bool = False) -> list[str]:
     """Short button labels (Yes-style first button when confident is handled
     by the notifier: it prepends ✓ to the first option)."""
     by_slug = {a.slug: a for a in activities}
     out = []
     for slug in option_slugs:
         a = by_slug.get(slug)
+        if slug == HOME and home_question:
+            out.append("Just at home")
+            continue
         out.append((a.name if a else slug.replace("_", " ")).capitalize())
     return out

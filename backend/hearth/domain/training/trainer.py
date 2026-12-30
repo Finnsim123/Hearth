@@ -52,6 +52,60 @@ def class_balance_weights(y, cap: float = 8.0):
     return w / m if m > 0 else w
 
 
+FILLER_MIN_MASS = 10.0     # see training_weights
+FILLER_SHARE = 0.3
+RECIPE = 2                 # bump when labels/weights/evaluation change so much that
+                           # an older model's stored metrics can't be compared
+
+
+def training_weights(y, provenance, filler, base, cfg: "TrainingConfig"):
+    """Per-window training weight. Three ideas, in this order:
+
+    1. Trust: what a person answered counts `confirmed_weight` times a window
+       that only a rule labeled.
+    2. Filler: a window NOBODY labeled (no rule matched, no answer) carries the
+       default activity, but that is "unknown", not evidence of it. There are
+       thousands of them, and among them are the very activities the person is
+       teaching. At full weight they drown the answers. Together they get
+       FILLER_SHARE of the best-known class: enough to keep the default class
+       alive, too little to overrule an answer.
+    3. Class balance on the resulting WEIGHTS (not on row counts), capped so a
+       rare class can't dominate.
+
+    Normalized to mean 1."""
+    import numpy as np
+    w = np.asarray(base, dtype=float).copy()
+    prov = np.asarray(provenance, dtype=object).astype(str)
+    fill = np.asarray(filler, dtype=bool)
+    y = np.asarray(y, dtype=object)
+    w[prov == "confirmed"] *= cfg.confirmed_weight
+    if fill.any():
+        known = [w[(y == c) & ~fill].sum() for c in set(y[~fill])]
+        budget = max(FILLER_MIN_MASS, FILLER_SHARE * max(known, default=0.0))
+        mass = w[fill].sum()
+        if mass > budget:
+            w[fill] *= budget / mass
+    if cfg.class_balance_cap:
+        classes = set(y)
+        total = w.sum()
+        for c in classes:
+            m = w[y == c].sum()
+            if m > 0:
+                boost = min(cfg.class_balance_cap, total / (len(classes) * m))
+                # balancing must not hand filler back the weight it just lost
+                w[y == c] *= np.where(fill[y == c], min(1.0, boost), boost)
+    m = w.mean()
+    return w / m if m > 0 else w
+
+
+def _family_params(cfg: "TrainingConfig") -> dict:
+    """training_weights already balances the classes. The estimators' own
+    class_weight="balanced" would do it a second time, on raw row counts, and
+    undo the filler handling."""
+    return {"class_weight": None} if cfg.class_balance_cap and \
+        cfg.model_family in ("random_forest", "logistic") else {}
+
+
 @dataclass(frozen=True)
 class TrainingConfig:
     """Every training behaviour knob in one place, so they are DATA (editable in
@@ -71,6 +125,8 @@ class TrainingConfig:
                                      # live as sleeping's all-zero column.
     promotion_margin: float = 0.02   # confirmed-accuracy CI slack tolerated before
                                      # a new model is rejected as a regression
+    confirmed_weight: float = 5.0    # one answer from a person counts like this many
+                                     # rule-labeled windows
     model_family: str = "random_forest"   # random_forest | gradient_boosting | logistic
     train_weeks: int = 8   # how far back each run reads features. 0 = ALL retained
                            # history (capped by retention.days) — more data, slower
@@ -178,6 +234,11 @@ def train_person(person_id: str, tsdb, repo, store,
         log.info("[%s] %d windows < %d — skip", person_id, len(feats), cfg.min_train_windows)
         return None
 
+    # home/away is known from the tracker (presence.py); read it before any
+    # column is dropped
+    from ..features.presence import AWAY, presence_series
+    presence = presence_series(feats, repo.bindings(), person_id)
+
     # never learn from another member's personal-cadence sensors (their alarm
     # says nothing about YOU — at best it leaks schedule correlation)
     from ..features.person_scope import drop_foreign_personal
@@ -205,18 +266,27 @@ def train_person(person_id: str, tsdb, repo, store,
     # set passed the champion/challenger gate. Matrix-only; discovery still
     # sees them; the comeback audition can re-admit them.
     from .selection import dropped_features
-    sel_drop = [c for c in feats.columns if c in set(dropped_features(repo, person_id))]
-    if sel_drop:
-        feats = feats.drop(columns=sel_drop)
-        try:
-            excluded = set(excluded) | set(sel_drop)
-        except Exception:
-            pass
+    # ROOT only: the trial judged them on home/away/sleeping. A stove plug says
+    # nothing about those and everything about cooking, so children keep them.
+    dropped = set(dropped_features(repo, person_id))
+    sel_drop = [c for c in feats.columns if c in dropped]
+    root_feats = feats.drop(columns=sel_drop) if sel_drop else feats
+    root_excluded = set(excluded) | set(sel_drop)
 
     default_activity = repo.get_setting("default_activity", "home") or "home"
-    bootstrap = bootstrap_labels(repo.rules(), feats, person_id, default_activity)
+    bootstrap, basis = bootstrap_labels(repo.rules(), feats, person_id,
+                                        default_activity, return_basis=True)
+    # the same facts the live predictor uses settle home/away here too, so the
+    # training labels can't contradict them (one stray tracker made nearly every
+    # absence look like "home")
+    out = presence == AWAY
+    bootstrap[out], basis[out] = AWAY, "tracker says away"
+    wrong = (presence == "home") & (bootstrap == AWAY)
+    bootstrap[wrong], basis[wrong] = default_activity, None
     events = tsdb.read_labels(person_id, start, end)
     labels, provenance, gold = merge_labels(bootstrap, events)
+    # nobody labeled these: no rule matched and no answer (see training_weights)
+    filler = basis.isna() & (provenance == "bootstrap")
     # merged activities: past labels of a folded slug count as the target (the
     # merge endpoint rechains aliases, so a single lookup resolves fully).
     aliases = repo.get_setting("activity.aliases") or {}
@@ -233,9 +303,9 @@ def train_person(person_id: str, tsdb, repo, store,
     pmap = parent_map(activities)
     coarse_labels = labels.map(lambda lab: to_coarse(lab, pmap))
 
-    record = _fit_node(person_id, "root", feats, coarse_labels, provenance, gold,
-                       repo, store, fset, end, excluded, force, cfg,
-                       baseline_labels=labels)
+    record = _fit_node(person_id, "root", root_feats, coarse_labels, provenance, gold,
+                       repo, store, fset, end, root_excluded, force, cfg,
+                       baseline_labels=labels, filler=filler)
     if record is not None:
         # time-conditioned transition matrices (audit F6): the forward filter
         # auto-detects the daypart structure and falls back to "all" when no
@@ -243,11 +313,13 @@ def train_person(person_id: str, tsdb, repo, store,
         from ..inference.smoothing import (learn_durations,
                                            learn_transitions_by_daypart)
         tz = repo.get_setting("timezone", "UTC") or "UTC"
+        # live windows start every 5 min; both learners count steps of 30 min
+        grid = coarse_labels[coarse_labels.index.floor("30min") == coarse_labels.index]
         repo.set_setting(f"transitions.{person_id}",
-                         learn_transitions_by_daypart(coarse_labels, tz))
+                         learn_transitions_by_daypart(grid, tz))
         # run-length histograms for the duration-aware filter (HSMM-lite):
         # how long this household's activities actually last
-        repo.set_setting(f"durations.{person_id}", learn_durations(coarse_labels))
+        repo.set_setting(f"durations.{person_id}", learn_durations(grid))
 
     for parent in parents_with_children(activities):
         fine = fine_label_series(labels, parent, pmap)
@@ -259,12 +331,13 @@ def train_person(person_id: str, tsdb, repo, store,
                      person_id, parent, int(mask.sum()), n_fine_children)
             continue
         _fit_node(person_id, parent, feats[mask], fine[mask], provenance[mask],
-                  gold[mask], repo, store, fset, end, excluded, force, cfg)
+                  gold[mask], repo, store, fset, end, excluded, force, cfg,
+                  filler=filler[mask])
     return record
 
 
 def _flat_baseline_metrics(feats, leaf_labels, provenance, gold, folds,
-                           end, cfg: TrainingConfig) -> dict:
+                           end, cfg: TrainingConfig, filler) -> dict:
     """Flat multiclass leaf model on the SAME rolling-origin folds as the
     hierarchy root — the silent control that tells us whether LCPN's extra
     complexity is paying off (audit F3). Pooled identically so the comparison
@@ -275,16 +348,15 @@ def _flat_baseline_metrics(feats, leaf_labels, provenance, gold, folds,
         return {}
 
     def _fit_fold(tm):
-        e = make_estimator(cfg.model_family)
+        e = make_estimator(cfg.model_family, **_family_params(cfg))
         Xt, yt = feats[tm], leaf_labels[tm]
         if e.supports_sample_weight:
             import numpy as np
             age_days = (end - Xt.index).total_seconds() / 86400
             w = np.asarray(0.5 ** (age_days / cfg.recency_half_life_days), dtype=float)
-            if cfg.class_balance_cap:
-                # same balancing as the main fit — the baseline comparison
-                # must not be won or lost on weighting differences
-                w = w * class_balance_weights(yt, cfg.class_balance_cap)
+            # same weighting as the main fit — the baseline comparison
+            # must not be won or lost on weighting differences
+            w = training_weights(yt, provenance[tm], filler[tm], w, cfg)
             e.fit(Xt, yt, sample_weight=w)
         else:
             e.fit(Xt, yt)
@@ -308,13 +380,21 @@ def _flat_baseline_metrics(feats, leaf_labels, provenance, gold, folds,
 
 def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
               repo, store, fset: str, end, excluded, force: bool,
-              cfg: TrainingConfig, baseline_labels=None) -> ModelRecord | None:
+              cfg: TrainingConfig, baseline_labels=None,
+              filler=None) -> ModelRecord | None:
     """Fit + evaluate + register + gate ONE hierarchy node's classifier.
 
     `baseline_labels` (root only): the FLAT leaf labels. A flat multiclass model
     is trained on the same split and its accuracy stored under
     metrics["flat_baseline"], so the hierarchy (LCPN) has to prove it beats the
-    simpler flat model — it doesn't always (audit F3)."""
+    simpler flat model — it doesn't always (audit F3).
+
+    `filler`: windows nobody labeled. They train with a small shared weight and
+    are never used to JUDGE a model: agreeing with a guess proves nothing."""
+    import numpy as np
+    if filler is None:
+        import pandas as pd
+        filler = pd.Series(False, index=feats.index)
     label_counts = {f"{prov}": int((provenance == prov).sum())
                     for prov in provenance.unique()}
     label_counts |= {f"class_{c}": int((labels == c).sum()) for c in labels.unique()}
@@ -339,6 +419,10 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
             log.info("[%s] %s-node: split too small — skip", person_id, node)
             return None
         folds = [(tm, ~tm)]
+    judged = [(tm, np.asarray(vm) & ~filler.to_numpy()) for tm, vm in folds]
+    judged = [(tm, vm) for tm, vm in judged if vm.sum() >= 5]
+    judged_on_filler = not judged                  # nothing known in recent weeks
+    folds = judged or folds
     train_mask = folds[-1][0]                      # most recent fold = the ship split
     X_train, y_train = feats[train_mask], labels[train_mask]
     val_mask = folds[-1][1]
@@ -347,7 +431,9 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     X_val, y_val = feats[val_mask][keep], y_val[keep]
 
     # tuning grid is RF-specific; other families train on their defaults for now
-    params = (_hyperparams(repo, f"{person_id}.{node}", fset, X_train, y_train, force, cfg)
+    known = ~filler[train_mask]
+    params = (_hyperparams(repo, f"{person_id}.{node}", fset, X_train[known],
+                           y_train[known], force, cfg)
               if cfg.model_family == "random_forest" else {})
 
     # confident-learning suspects from the PREVIOUS train: their weight drops
@@ -363,25 +449,23 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     current = next((m for m in repo.models(person_id)
                     if m.promoted and m.node == node), None)
     champ_est = None
-    if current is not None:
+    if current is not None and _comparable({"recipe": RECIPE}, current):
         try:
             champ_est = store.load(current)
         except Exception:
             log.debug("champion load failed — PCT/churn off", exc_info=True)
 
     def _fit_fold(tm):
-        e = make_estimator(cfg.model_family, **params)
+        e = make_estimator(cfg.model_family, **{**_family_params(cfg), **params})
         Xt, yt = feats[tm], labels[tm]
         if e.supports_sample_weight:
-            import numpy as np
             age_days = (end - Xt.index).total_seconds() / 86400
             w = np.asarray(0.5 ** (age_days / cfg.recency_half_life_days), dtype=float)
             w = w * w_suspect.reindex(Xt.index).fillna(1.0).to_numpy()
             if champ_est is not None:
                 # PCT (Yan 2021): don't regress on what the live model gets right
                 w = w * pct_weights(champ_est, Xt, yt)
-            if cfg.class_balance_cap:
-                w = w * class_balance_weights(yt, cfg.class_balance_cap)
+            w = training_weights(yt, provenance[tm], filler[tm], w, cfg)
             e.fit(Xt, yt, sample_weight=w)
         else:
             e.fit(Xt, yt)
@@ -391,10 +475,17 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     if pooled is None:
         log.info("[%s] %s-node: no scoreable out-of-sample rows — skip", person_id, node)
         return None
-    probs_p, y_p, prov_p, gold_p, est = pooled     # est = last fold's fit (ships)
+    probs_p, y_p, prov_p, gold_p, est = pooled     # est = last fold's fit
     tz = repo.get_setting("timezone", "UTC") or "UTC"
     metrics = evaluate_model(PrefitProba(probs_p), probs_p, y_p, prov_p, gold_p, tz=tz)
     metrics["cv_folds"] = len(folds)
+    metrics["recipe"] = RECIPE
+    metrics["n_filler"] = int(filler.sum())
+    if judged_on_filler:
+        metrics["judged_on_filler"] = True
+    answered = labels.index[(provenance == "confirmed").to_numpy()]
+    if len(answered):
+        metrics["last_confirmed"] = answered.max().isoformat()
     metrics["n_train"] = int(len(X_train))
     metrics["feature_count"] = int(X_train.shape[1])
     metrics["validation_status"] = validation_status(
@@ -409,7 +500,10 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     train_acc = float((est.predict_proba(X_train).idxmax(axis=1) == y_train).mean())
     metrics["accuracy_train"] = round(train_acc, 4)
     metrics["hyperparams"] = params
-    if len(X_val) >= 100:
+    # every class needs a few real examples to calibrate on: with one or two, the
+    # curve would push exactly the rare, just-learned activity down to nothing
+    counts = y_val.value_counts()
+    if len(X_val) >= 100 and all(counts.get(c, 0) >= 5 for c in est.classes_):
         # AFTER evaluation (metrics stay honest). Fit isotonic on an EARLIER
         # calib slice and measure reliability out-of-sample on the later check
         # slice (audit F4 — don't fit and trust on the same points), then refit
@@ -442,7 +536,7 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
 
     if baseline_labels is not None:
         bl = _flat_baseline_metrics(feats, baseline_labels, provenance, gold,
-                                    folds, end, cfg)
+                                    folds, end, cfg, filler)
         if bl:
             metrics["flat_baseline"] = bl      # hierarchy must beat this (F3)
     if excluded:
@@ -488,10 +582,19 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
                 metrics["churn"] = cm
                 allowed, why = churn_allows(metrics, current.metrics,
                                             wilson_interval)
-                if not allowed:
+                # a model that learned from new answers is SUPPOSED to differ
+                if not allowed and not _new_answers(label_counts, metrics, current):
                     cm["veto"] = why
         except Exception:
             log.debug("churn measure failed", exc_info=True)
+
+    # Ship a model fitted on EVERYTHING. The one judged above never saw the last
+    # days, which is where the newest answers are; the scores and the calibration
+    # it earned carry over.
+    shipped = _fit_fold(np.ones(len(feats), dtype=bool))
+    if getattr(est, "calibrators", None) and set(shipped.classes_) == set(est.classes_):
+        shipped.calibrators = est.calibrators
+    metrics["n_train_shipped"] = int(len(feats))
 
     stem = person_id if node == "root" else f"{person_id}-{node}"
     n_prior = len([m for m in repo.models(person_id) if m.node == node])
@@ -499,7 +602,7 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     record = ModelRecord(person_id=person_id, version=version, node=node,
                          algo=cfg.model_family, feature_set=fset, trained_at=end,
                          label_counts=label_counts, metrics=metrics)
-    record.path = store.save(est, record)
+    record.path = store.save(shipped, record)
     record = repo.save_model(record)
 
     veto = (metrics.get("churn") or {}).get("veto")
@@ -542,13 +645,27 @@ def _hyperparams(repo, person_id: str, fset: str, X_train, y_train,
     return params
 
 
+def _comparable(metrics: dict, current: ModelRecord) -> bool:
+    """False when the live model was scored under another recipe: older scores counted
+    agreement with unlabeled windows, so nothing honest can beat them."""
+    return (current.metrics or {}).get("recipe") == (metrics or {}).get("recipe")
+
+
+def _new_answers(label_counts: dict, metrics: dict, current: ModelRecord) -> bool:
+    """Did this run learn from answers the live model has not seen?"""
+    if (label_counts or {}).get("confirmed", 0) > (current.label_counts or {}).get("confirmed", 0):
+        return True
+    return ((metrics or {}).get("last_confirmed") or "") > \
+        ((current.metrics or {}).get("last_confirmed") or "")
+
+
 def promotion_gate(new: ModelRecord, current: ModelRecord | None,
                    margin: float = 0.02) -> bool:
     """Promote iff new's accuracy isn't credibly worse (CI overlap, RESEARCH.md
     P6). Compares on the most trustworthy metric both models have: GOLD (unbiased
     ε-explore) accuracy first (audit F1), else confirmed accuracy, else bootstrap
     agreement. No current model -> promote. `margin` is the tolerated CI slack."""
-    if current is None:
+    if current is None or not _comparable(new.metrics, current):
         return True
     # prefer the unbiased gold metric, then confirmed, then bootstrap
     for key, n_key in (("accuracy_gold", "n_gold"), ("accuracy_confirmed", "n_confirmed")):
@@ -557,6 +674,10 @@ def promotion_gate(new: ModelRecord, current: ModelRecord | None,
             new_lo, _ = wilson_interval(round(new.metrics[key] * n_new), n_new)
             cur_lo, _ = wilson_interval(round(current.metrics[key] * n_cur), n_cur)
             return new_lo >= cur_lo - margin
+    # no human-checked windows on both sides: agreement with the rules may not
+    # hold back a model that has new answers to show for itself
+    if _new_answers(new.label_counts, new.metrics, current):
+        return True
     a, b = new.metrics.get("accuracy_bootstrap"), current.metrics.get("accuracy_bootstrap")
     return a is None or b is None or a >= b - margin
 
@@ -568,6 +689,10 @@ def promotion_explain(new: ModelRecord, current: ModelRecord | None,
     if current is None:
         return {"promoted": True, "basis": "first",
                 "reason": "First model for this person — promoted by default."}
+    if not _comparable(new.metrics, current):
+        return {"promoted": True, "basis": "recipe",
+                "reason": "The live model was scored in an older way that can't "
+                          "be compared, so the new one takes over."}
     veto = (new.metrics.get("churn") or {}).get("veto")
     for key, n_key, lbl in (("accuracy_gold", "n_gold", "real-world"),
                             ("accuracy_confirmed", "n_confirmed", "confirmed")):
@@ -582,6 +707,9 @@ def promotion_explain(new: ModelRecord, current: ModelRecord | None,
             return {"promoted": ok, "basis": lbl,
                     "reason": f"{lbl} accuracy CI lower bound {new_lo:.0%} "
                               f"{'≥' if ok else '<'} live {cur_lo:.0%} − margin {margin:.0%}"}
+    if _new_answers(new.label_counts, new.metrics, current):
+        return {"promoted": True, "basis": "new answers",
+                "reason": "It learned from answers the live model hasn't seen."}
     a, b = new.metrics.get("accuracy_bootstrap"), current.metrics.get("accuracy_bootstrap")
     ok = a is None or b is None or a >= b - margin
     if ok and veto:

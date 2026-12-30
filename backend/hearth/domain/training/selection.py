@@ -138,13 +138,18 @@ def _trial_matrices(person_id: str, tsdb, repo):
         feats = feats.drop(columns=[c for c in feats.columns
                                     if any(c == n or c.startswith(f"{n}_") for n in excl)])
     default_activity = repo.get_setting("default_activity", "home") or "home"
-    bootstrap = bootstrap_labels(repo.rules(), feats, person_id, default_activity)
+    bootstrap, basis = bootstrap_labels(repo.rules(), feats, person_id,
+                                        default_activity, return_basis=True)
     labels, provenance, _gold = merge_labels(bootstrap, tsdb.read_labels(person_id, start, end))
     aliases = repo.get_setting("activity.aliases") or {}
     if aliases:
         labels = labels.map(lambda lab: aliases.get(lab, lab))
     pmap = parent_map(repo.activities())
     labels = labels.map(lambda lab: to_coarse(lab, pmap))
+    # judge features on windows somebody labeled, not on unlabeled filler
+    known = ~(basis.isna() & (provenance == "bootstrap"))
+    if known.sum() >= cfg.min_train_windows and labels[known].nunique() >= 2:
+        feats, labels, provenance = feats[known], labels[known], provenance[known]
     if labels.nunique() < 2:
         return None
     return feats, labels, provenance, cfg, end

@@ -436,6 +436,8 @@ from(bucket: "{FEAT_BUCKET}")
              .field("window_ts", label.window_ts.timestamp()))
         if label.activity:
             p = p.field("activity", label.activity)
+        if label.at is not None:
+            p = p.field("at_ts", label.at.timestamp())
         self.write_api.write(bucket=ML_BUCKET, record=p)
 
     def read_labels(self, person: str, start: datetime, end: datetime) -> list[LabelEvent]:
@@ -452,7 +454,13 @@ from(bucket: "{ML_BUCKET}")
         out: list[LabelEvent] = []
         if df.empty or "label" not in df.columns:
             return out
+        # Influx returns one table per provenance/source, so rows are NOT in time
+        # order across sources: without this an old tap could beat the correction
+        # made later in the inbox. merge_labels relies on oldest-first.
+        if "_time" in df.columns:
+            df = df.sort_values("_time", kind="stable")
         for _, r in df.iterrows():
+            at_ts = r.get("at_ts") if "at_ts" in df.columns else None
             out.append(LabelEvent(
                 person_id=person,
                 window_ts=datetime.fromtimestamp(float(r["window_ts"]), tz=timezone.utc),
@@ -460,7 +468,9 @@ from(bucket: "{ML_BUCKET}")
                 activity=str(r["activity"]) if "activity" in df.columns and pd.notna(r.get("activity")) else None,
                 provenance=Provenance(r["provenance"]),
                 source=str(r.get("source", "ui")),
-                gold=bool(r["gold"]) if "gold" in df.columns and pd.notna(r.get("gold")) else False))
+                gold=bool(r["gold"]) if "gold" in df.columns and pd.notna(r.get("gold")) else False,
+                at=datetime.fromtimestamp(float(at_ts), tz=timezone.utc)
+                if pd.notna(at_ts) else None))
         return out
 
     def read_predictions(self, person: str, start: datetime, end: datetime) -> list[dict]:

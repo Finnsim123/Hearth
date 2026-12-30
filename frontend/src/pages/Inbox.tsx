@@ -9,7 +9,7 @@ import { cheerBuddy } from "../components/buddyBus";
 import { useActivityColors } from "../activityColors";
 
 type Question = { id: number; person_id: string; window_ts: string; predicted: string;
-                  confidence: number; alternatives: string[] };
+                  confidence: number; alternatives: string[]; moment?: string };
 type Activity = { slug: string; name: string; enabled: boolean };
 
 const KNOWN: IconName[] = ["sleeping", "away", "home", "cooking", "eating", "movie", "working"];
@@ -53,7 +53,7 @@ function QuestionCard({ q, activities, onDone }: {
         <Icon name="question" size={18} />
         <span style={{ fontSize: 14.5 }}>
           <strong style={{ fontWeight: 500, textTransform: "capitalize" }}>{q.person_id}</strong>,{" "}
-          {fmt(q.window_ts)} — I guessed{" "}
+          {fmt(q.moment ?? q.window_ts)} — I guessed{" "}
           <em style={{ fontStyle: "normal", color: colorOf(q.predicted), fontWeight: 500,
                        display: "inline-flex", alignItems: "center", gap: 5, verticalAlign: "middle" }}>
             {dot(q.predicted)}{q.predicted.replace("_", " ")}</em>{" "}

@@ -20,15 +20,36 @@ from ..schemas import Binding, Role
 AWAY = "away"
 
 
+def presence_columns(bindings: list[Binding], person_id: str) -> list[str]:
+    """The tracker columns that decide home/away for this person. Home
+    Assistant's own `person.*` entity already combines that person's trackers in
+    the way the household configured, so when it is bound it decides ALONE: an
+    iPad that never leaves the house must not keep its owner at home."""
+    own = [b for b in bindings
+           if b.enabled and b.role == Role.PERSON and b.person_id == person_id]
+    official = [b for b in own if b.entity_id.startswith("person.")]
+    return [f"{b.name}_home_last" for b in (official or own)]
+
+
 def presence_state(row, bindings: list[Binding], person_id: str) -> str | None:
-    """'home' | 'away' | None from this person's tracker(s). Any tracker
+    """'home' | 'away' | None (unknown). Without a `person.*` entity any tracker
     reading home wins (you're home if you're home on either phone)."""
-    cols = [f"{b.name}_home_last" for b in bindings
-            if b.role == Role.PERSON and b.person_id == person_id]
+    cols = presence_columns(bindings, person_id)
     seen = [row[c] for c in cols if c in row.index and row[c] in (0.0, 1.0)]
     if not seen:
         return None
     return "home" if any(v == 1.0 for v in seen) else AWAY
+
+
+def presence_series(feats, bindings: list[Binding], person_id: str):
+    """presence_state for every row: Series of 'home' | 'away' | None."""
+    import pandas as pd
+    out = pd.Series(None, index=feats.index, dtype=object)
+    cols = [c for c in presence_columns(bindings, person_id) if c in feats.columns]
+    if cols:
+        out[(feats[cols] == 0.0).any(axis=1)] = AWAY
+        out[(feats[cols] == 1.0).any(axis=1)] = "home"
+    return out
 
 
 def gate_row(row, presence: str | None):

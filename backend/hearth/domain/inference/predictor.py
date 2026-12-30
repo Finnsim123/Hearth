@@ -145,11 +145,9 @@ def predict_person(person_id: str, tsdb, repo, store) -> list[Prediction]:
         # fine label; applying it to the rules row could flip the argmax away
         # from the rule we then cite as the reason.
         if (trans or markers) and history and version != RULES_VERSION:
-            prev = history[0]
-            prev_ts = prev.window_ts if prev.window_ts.tzinfo else \
-                prev.window_ts.replace(tzinfo=timezone.utc)
-            if abs((ts.to_pydatetime() - prev_ts).total_seconds() - 1800) < 1:
-                prev_state = prev.parent or prev.predicted
+            from .smoothing import previous_run
+            prev_state, run_len = previous_run(history, ts.to_pydatetime())
+            if prev_state is not None:
                 # learned transition prior (stationary, daypart-keyed). With
                 # duration stats the self-transition also DECAYS as the run
                 # outlives the household's typical duration for that activity
@@ -161,18 +159,6 @@ def predict_person(person_id: str, tsdb, repo, store) -> list[Prediction]:
                         local_hour = ts.tz_convert(ZoneInfo(tz_name)).hour
                     except Exception:
                         local_hour = ts.hour
-                    run_len = None
-                    if durations:
-                        # walk newest-first history while the state holds and
-                        # the 30-min grid stays contiguous
-                        run_len, cursor = 1, prev_ts
-                        for p in history[1:]:
-                            p_ts = p.window_ts if p.window_ts.tzinfo else \
-                                p.window_ts.replace(tzinfo=timezone.utc)
-                            if abs((cursor - p_ts).total_seconds() - 1800) > 1 \
-                                    or (p.parent or p.predicted) != prev_state:
-                                break
-                            run_len, cursor = run_len + 1, p_ts
                     row = transition_filter(row, prev_state, trans,
                                             daypart=int(_bucket(int(local_hour))),
                                             durations=durations, run_len=run_len)
@@ -242,6 +228,8 @@ def predict_person(person_id: str, tsdb, repo, store) -> list[Prediction]:
         if version != RULES_VERSION:
             pset = prediction_set(probabilities, conformals.get(node_used))
         smoothed = _apply_smoothing(history, predicted, confidence)
+        if smoothed == AWAY and presence_by_ts.get(ts) == "home":
+            smoothed = predicted            # just came home: no lingering "away"
         smoothed = apply_abstain(smoothed, confidence, out_pol, pred_set=pset)
         pred = Prediction(person_id=person_id, window_ts=ts.to_pydatetime(),
                           model_version=version, predicted=predicted,
@@ -286,6 +274,33 @@ def _history(tsdb, person_id: str, now: datetime) -> list:
     return out
 
 
+ASK_MAX_AGE = timedelta(minutes=45)
+
+
+def _askable(person_id: str, preds: list, tsdb, repo):
+    """(prediction to consider asking about, presence). When the realtime lane
+    already wrote the newest window there is nothing new here, but its prediction
+    is just as good a reason to ask: without this, a changed activity (the most
+    interesting moment) was never asked about."""
+    from ..features.presence import presence_columns, presence_state
+    now = datetime.now(timezone.utc)
+    pred = preds[-1] if preds else next(iter(_history(tsdb, person_id, now)), None)
+    if pred is None:
+        return None, None
+    start = pred.window_ts if pred.window_ts.tzinfo else \
+        pred.window_ts.replace(tzinfo=timezone.utc)
+    if now - start > ASK_MAX_AGE:            # "right now" would be a lie
+        return None, None
+    bindings = repo.bindings()
+    if not presence_columns(bindings, person_id):
+        return pred, None                    # no tracker: the model has to ask
+    feats = tsdb.read_features(person_id, active_feature_set_version(repo),
+                               now - timedelta(hours=1), now)
+    if feats.empty:
+        return pred, "unknown"
+    return pred, presence_state(feats.iloc[-1], bindings, person_id) or "unknown"
+
+
 async def predict_latest(tsdb, repo, store, publisher=None, notifier=None) -> None:
     """Scheduler entrypoint: predict, publish, maybe ask. Heartbeats."""
     from ..labeling.active import maybe_ask
@@ -303,9 +318,11 @@ async def predict_latest(tsdb, repo, store, publisher=None, notifier=None) -> No
                     publisher.publish(pred)
                 except Exception:
                     log.exception("publish failed")
-        if preds and notifier is not None:
+        if notifier is not None:
             try:
-                await maybe_ask(preds[-1], person, repo, notifier)
+                pred, presence = _askable(person.id, preds, tsdb, repo)
+                if pred is not None:
+                    await maybe_ask(pred, person, repo, notifier, presence=presence)
             except Exception:
                 # a bad timezone setting or sqlite hiccup must not abort the
                 # loop for other members or skip the heartbeat
