@@ -61,3 +61,13 @@ def test_prefix_match_is_exact_not_substring():
     feats = pd.DataFrame([[1, 2]], columns=["bob_step_delta", "bob_stepper_watts"])
     out, dropped = drop_foreign_personal(feats, bindings, PERSONS, "alice")
     assert dropped == ["bob_step_delta"] and "bob_stepper_watts" in out.columns
+
+
+def test_a_switched_off_sensor_no_longer_counts():
+    import pandas as pd
+    feats = pd.DataFrame({c: [1.0] for c in ("bed_on_last", "bed_left_on_last", "hour_sin")})
+    bindings = [Binding(entity_id="x.bed", role=Role.BED, name="bed", enabled=False),
+                Binding(entity_id="x.bed_left", role=Role.BED, name="bed_left")]
+    out, dropped = drop_foreign_personal(feats, bindings, PERSONS, "alice")
+    assert dropped == ["bed_on_last"]
+    assert list(out.columns) == ["bed_left_on_last", "hour_sin"]

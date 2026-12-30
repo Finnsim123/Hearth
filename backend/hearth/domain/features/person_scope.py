@@ -60,16 +60,36 @@ def foreign_personal_prefixes(bindings: list[Binding], persons: list[Person],
     return out
 
 
+def switched_off_columns(columns, bindings: list[Binding]) -> list[str]:
+    """Columns that stored windows still carry for a sensor that has since been
+    switched off. The longest matching name owns a column, so switching off
+    "bed" leaves "bed_left_…" alone."""
+    on = {b.name: b.enabled for b in bindings}
+    names = sorted(on, key=len, reverse=True)
+    out = []
+    for c in columns:
+        owner = next((n for n in names if c == n or c.startswith(n + "_")), None)
+        if owner is not None and not on[owner]:
+            out.append(c)
+    return out
+
+
 def drop_foreign_personal(feats, bindings: list[Binding], persons: list[Person],
                           target_person: str):
-    """Remove other members' personal columns from a feature DataFrame.
+    """Remove other members' personal columns, and those of sensors that are
+    switched off, from a feature DataFrame.
     Returns (filtered_df, dropped_column_names)."""
     prefixes = foreign_personal_prefixes(bindings, persons, target_person)
-    if not prefixes:
-        return feats, []
     dropped = [c for c in feats.columns
                if any(c == p or c.startswith(p + "_") for p in prefixes)]
     if dropped:
         log.info("[%s] excluding %d foreign personal feature(s): %s",
                  target_person, len(dropped), ", ".join(sorted(dropped)[:8]))
+    off = switched_off_columns(feats.columns, bindings)
+    if off:
+        log.info("[%s] excluding %d column(s) of sensors that are switched off",
+                 target_person, len(off))
+        dropped += [c for c in off if c not in set(dropped)]
+    if not dropped:
+        return feats, []
     return feats.drop(columns=dropped), dropped
