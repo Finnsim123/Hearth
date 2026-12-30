@@ -27,13 +27,24 @@ def presence(series: pd.Series, b: Binding) -> dict[str, float]:
             "transitions": float((on.diff().abs() > 0).sum())}
 
 
+_ON_OFF_DOMAINS = ("binary_sensor.", "input_boolean.", "switch.")
+
+
 def bed(series: pd.Series, b: Binding) -> dict[str, float]:
+    """options: `threshold` and `occupied_when` ("above", the default, or "below"
+    for pads whose voltage DROPS when someone lies down)."""
     s = _num(series).dropna()
-    thr = float(b.options.get("threshold", 1.5))
+    # on/off sensors only reach 1, so the analog default could never be crossed
+    on_off = b.entity_id.startswith(_ON_OFF_DOMAINS)
+    thr = float(b.options.get("threshold", 0.5 if on_off else 1.5))
     if s.empty:  # sentinel -1 applied by impute(): "no sensor" != "empty bed"
         return {"mean": math.nan, "max": math.nan, "occupied": math.nan}
+    if b.options.get("occupied_when") == "below":
+        occupied = s.median() < thr         # median: one glitch isn't a sleeper
+    else:
+        occupied = s.max() > thr
     return {"mean": float(s.mean()), "max": float(s.max()),
-            "occupied": float(s.max() > thr)}
+            "occupied": float(occupied)}
 
 
 def power(series: pd.Series, b: Binding) -> dict[str, float]:

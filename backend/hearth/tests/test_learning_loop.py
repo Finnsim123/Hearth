@@ -422,3 +422,15 @@ async def test_connects_once_the_database_is_back():
     assert restarts == [1]
 
 
+
+
+# ── bed sensors ────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("entity, options, value, occupied", [
+    ("binary_sensor.bed", {}, 1.0, 1.0), ("binary_sensor.bed", {}, 0.0, 0.0),
+    ("sensor.pad_v", {"threshold": 2.0, "occupied_when": "below"}, 3.15, 0.0),
+    ("sensor.pad_v", {"threshold": 2.0, "occupied_when": "below"}, 0.6, 1.0),
+    ("sensor.pad_v", {}, 3.0, 1.0)])
+def test_bed_direction(entity, options, value, occupied):
+    from hearth.domain.features.extractors import bed
+    b = Binding(entity_id=entity, role=Role.BED, name="bed", options=options)
+    assert bed(pd.Series([value] * 4), b)["occupied"] == occupied
