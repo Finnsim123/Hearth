@@ -26,7 +26,7 @@ MARGIN_THRESHOLD = 0.25  # top-2 gap: cooking 55% vs eating 43% is a GREAT
 EPSILON = 0.07
 COOLDOWN_MIN = 30
 REPEAT_MIN = 90
-EXPIRE_HOURS = 12        # unanswered questions expire after this many hours
+EXPIRE_HOURS = 24        # unanswered questions expire after this many hours
 
 
 @dataclass(frozen=True)

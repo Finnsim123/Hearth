@@ -405,6 +405,18 @@ def build_scheduler(deps: dict) -> AsyncIOScheduler:
             except Exception:
                 log.exception("issue watch failed")
 
+        async def _publish_questions() -> None:
+            # open questions as an HA entity, so a dashboard can show them
+            for person in repo.persons():
+                if person.enabled:
+                    try:
+                        await deps["notifier"].publish_questions(person.id)
+                    except Exception:
+                        log.exception("publishing open questions failed")
+
+        scheduler.add_job(_publish_questions, "interval", minutes=1,
+                          id="publish_questions", max_instances=1, coalesce=True)
+
         scheduler.add_job(_issue_watch, "interval", minutes=5,
                           id="issue_watch", max_instances=1, coalesce=True)
         scheduler.add_job(_llm_credit_watch, "interval", minutes=15,

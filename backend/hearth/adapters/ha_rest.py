@@ -11,6 +11,7 @@ ask():    dynamic actionable questions (phrasing engine). Action ids carry the
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 
 MUTE_SETTING = "notify.mute_entity"     # HA entity id; state "on" = mute pushes
 _MUTE_CACHE_S = 60.0                    # don't hammer HA before every push
+REPUBLISH_S = 300.0                     # HA drops a pushed state when it restarts
 
 
 async def ha_entity_state(repo, entity_id: str) -> str | None:
@@ -55,6 +57,7 @@ class HaRestNotifier:
         self.base_url = base_url  # Hearth's own URL for deep links (settings)
         self._mute_at = 0.0       # monotonic ts of the last mute check
         self._mute_val = False
+        self._published: dict[str, tuple[list, float]] = {}   # person -> (list, when)
 
     async def _muted(self) -> bool:
         """True while the configured mute entity (vacation mode, guest mode, …)
@@ -112,6 +115,44 @@ class HaRestNotifier:
             log.warning("fire_event %s failed: %s", event_type, exc)
             return False
 
+    async def publish_questions(self, person_id: str) -> bool:
+        """sensor.hearth_<person>_questions: how many are open, with the questions
+        and their choices as attributes, so a dashboard can show and answer them.
+        Sent when something changed, and now and then because HA forgets such a
+        state at a restart."""
+        from ..domain.labeling.board import open_board
+        board = open_board(self.repo, person_id)
+        last, when = self._published.get(person_id, (None, 0.0))
+        if board == last and time.monotonic() - when < REPUBLISH_S:
+            return False
+        conn = self.repo.get_connection("ha")
+        if conn is None:
+            return False
+        entity = f"sensor.hearth_{re.sub(r'[^a-z0-9_]', '_', person_id.lower())}_questions"
+        name = next((p.name for p in self.repo.persons() if p.id == person_id), person_id)
+        payload = {"state": str(len(board)),
+                   "attributes": {"friendly_name": f"Hearth questions for {name}",
+                                  "icon": "mdi:chat-question", "questions": board}}
+        try:
+            ha_gate.check(conn)
+            async with aiohttp.ClientSession() as session:
+                async with session.post(f"{conn['url'].rstrip('/')}/api/states/{entity}",
+                                        json=payload,
+                                        headers={"Authorization": f"Bearer {conn['token']}"},
+                                        timeout=aiohttp.ClientTimeout(10)) as r:
+                    ha_gate.verify(conn, r)
+        except Exception as exc:
+            log.warning("publishing questions to HA failed: %s", exc)
+            return False
+        self._published[person_id] = (board, time.monotonic())
+        return True
+
+    def _answer_page(self) -> str | None:
+        """The HA dashboard page that shows the questions, when there is one
+        (setting `questions.page`, e.g. "/my-dashboard/questions"). Unlike
+        Hearth's own page it also opens away from home."""
+        return self.repo.get_setting("questions.page") or None
+
     async def notify(self, person: Person, title: str, message: str,
                      data: dict | None = None) -> bool:
         if not person.has_device or not person.notify_service:
@@ -167,7 +208,8 @@ class HaRestNotifier:
         # a tap opens the answers themselves, without a login; the buttons only
         # show when the notification is held down (iPhone) or pulled open
         from ..security import answer_key
-        deep_link = f"{base.rstrip('/')}/api/answer/{question.id}/{answer_key(question.id)}"
+        deep_link = self._answer_page() or \
+            f"{base.rstrip('/')}/api/answer/{question.id}/{answer_key(question.id)}"
         message = f"{message}\nTap or hold to answer."
         payload = {
             "title": "What are you up to?",

@@ -519,3 +519,108 @@ def test_inbox_refuses_an_activity_that_does_not_exist(api):
     assert client.post(f"/api/inbox/{q.id}/answer", json={"answer": "flying"}).status_code == 400
     assert not tsdb.labels and repo.get_question(q.id).status == "open"
     assert client.post(f"/api/inbox/{q.id}/answer", json={"answer": "cooking"}).status_code == 200
+
+
+# ── questions on a dashboard (also away from home) ─────────────────────────
+def test_open_questions_carry_every_choice_in_plain_words(api):
+    from hearth.domain.labeling.board import open_board
+    from hearth.domain.schemas import Activity
+    _, repo, _ = api
+    for slug, name in (("away", "Away"), ("home", "Home"), ("cooking", "Cooking"),
+                       ("movie", "Movie"), ("deep_work", "Deep work")):
+        repo.save_activity(Activity(slug=slug, name=name))
+    q = _question(repo, alternatives=["cooking", "home"], asked=["away", "cooking", "home"])
+    [b] = open_board(repo, "alice")
+    assert b["id"] == q.id and b["text"].startswith("What were you doing at ")
+    assert [c["title"] for c in b["choices"]] == ["Cooking", "Just at home"]
+    assert [c["choice"] for c in b["more"]] == ["movie", "deep_work"]    # never "away"
+    assert open_board(repo, "bob") == []
+
+
+def test_answer_by_name_and_skip(api):
+    from hearth.domain.schemas import Activity
+    client, repo, tsdb = api
+    repo.save_activity(Activity(slug="deep_work", name="Deep work"))
+    a, b = _question(repo), _question(repo)
+
+    def act(x):
+        return client.post("/api/feedback/action", json={"action": x})
+    assert act(f"HEARTH_{a.id}_dancing").status_code == 400
+    assert act(f"HEARTH_{a.id}_deep_work").json()["answer"] == "deep_work"
+    assert act(f"HEARTH_{b.id}_skip").json()["ok"]
+    assert [e.label for e in tsdb.labels] == ["deep_work"]
+    assert repo.open_questions("alice") == []
+
+
+@pytest.mark.asyncio
+async def test_questions_are_sent_to_ha_when_they_change(api, monkeypatch):
+    from hearth.adapters import ha_rest
+    _, repo, _ = api
+    repo.set_connection("ha", "http://ha", "t")
+    sent = []
+
+    class Reply:
+        status = 200
+        def raise_for_status(self): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+
+    class Session:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        def post(self, url, json, **k):
+            sent.append((url, json["state"]))
+            return Reply()
+    monkeypatch.setattr(ha_rest.aiohttp, "ClientSession", Session)
+    n = ha_rest.HaRestNotifier(repo)
+    await n.publish_questions("alice")
+    await n.publish_questions("alice")
+    q = _question(repo)
+    await n.publish_questions("alice")
+    repo.supersede_question(q.id)
+    await n.publish_questions("alice")
+    url = "http://ha/api/states/sensor.hearth_alice_questions"
+    assert sent == [(url, "0"), (url, "1"), (url, "0")]
+
+
+@pytest.mark.asyncio
+async def test_a_tap_opens_the_dashboard_page_when_there_is_one(api, monkeypatch):
+    from hearth.adapters.ha_rest import HaRestNotifier
+    from hearth.domain.schemas import Person
+    _, repo, _ = api
+    n, sent = HaRestNotifier(repo), []
+
+    async def post(service, payload):
+        sent.append(payload["data"]["url"])
+        return True
+    monkeypatch.setattr(n, "_post_notify", post)
+    alice, q = Person(id="alice", name="Alice", notify_service="mobile_app_x"), _question(repo)
+    await n.ask(q, alice)
+    repo.set_setting("questions.page", "/my-dashboard/questions")
+    await n.ask(q, alice)
+    assert "/api/answer/" in sent[0] and sent[1] == "/my-dashboard/questions"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,asked", [("away", 0), ("home", 1)])
+async def test_no_old_questions_while_travelling(label, asked, monkeypatch):
+    from types import SimpleNamespace
+    from hearth.domain.labeling import harvest
+    from hearth.domain.training import label_quality
+    now = datetime.now(UTC)
+    saved = []
+    repo = SimpleNamespace(
+        get_setting=lambda k, d=None: d, set_setting=lambda k, v: None,
+        persons=lambda: [SimpleNamespace(id="a", enabled=True, has_device=False)],
+        open_questions=lambda p: [], question_windows_since=lambda p, s: set(),
+        activities=lambda: [], bindings=lambda: [], save_question=saved.append)
+    rows = [{"time": (now + timedelta(minutes=5 * i)).isoformat(), "predicted": label,
+             "smoothed": label, "confidence": 0.9, "model_version": "fact-v0"}
+            for i in range(12)]
+    tsdb = SimpleNamespace(read_predictions=lambda *a: rows, read_labels=lambda *a: [])
+    monkeypatch.setattr(label_quality, "suspects_to_ask", lambda *a, **k: [
+        {"ts": now.isoformat(), "given": "cooking", "suggested": "movie"}])
+    monkeypatch.setattr(label_quality, "mark_asked", lambda *a: None)
+    await harvest.run_harvest(repo, tsdb)
+    assert len(saved) == asked

@@ -190,7 +190,10 @@ async def run_harvest(repo, tsdb, notifier=None) -> dict:
         # CONFIRMED answer outranks the old one at the next label merge.
         try:
             from ..training.label_quality import mark_asked, suspects_to_ask
-            suspects = suspects_to_ask(repo, person.id, max_n=2)
+            # someone who was out all day is travelling: leave them alone
+            at_home = any(r["label"] != "away" and r["minutes"] >= MIN_RUN_MIN
+                          for r in segment_runs(preds))
+            suspects = suspects_to_ask(repo, person.id, max_n=2) if at_home else []
             for sp in suspects:
                 repo.save_question(Question(
                     person_id=person.id,
@@ -210,11 +213,19 @@ async def run_harvest(repo, tsdb, notifier=None) -> dict:
             out[person.id] = n
             if notifier is not None and person.has_device:
                 try:
+                    publish = getattr(notifier, "publish_questions", None)
+                    if publish is not None:
+                        await publish(person.id)        # there before the tap is
+                    url = repo.get_setting("questions.page")
+                    if not url:                         # an HA path would be a wrong page
+                        base = (repo.get_setting("hearth_base_url", "") or "").rstrip("/")
+                        url = f"{base}/inbox" if base else None
                     await notifier.notify(
                         person, "Quick recap of yesterday?",
-                        f"{n} moment{'s' if n != 1 else ''} I'd like to double-check "
-                        "— 30 seconds in the Inbox settles it.",
-                        data={"url": "/inbox"})
+                        f"{n} moment{'s' if n != 1 else ''} I'm not sure about. "
+                        "Tap to answer.",
+                        data={"url": url, "clickAction": url, "tag": "hearth_recap"}
+                        if url else None)
                 except Exception:
                     log.exception("harvest: summary push failed for %s", person.id)
     if out:

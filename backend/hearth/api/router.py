@@ -2345,27 +2345,39 @@ def build_api_router(deps: dict) -> APIRouter:
         return {"ok": True}
 
     def _moment(q):
-        """The moment a question was about. A follow-up (after No/Other) is about
-        the same moment as the question that started it."""
-        from ..domain.labeling.merge import answer_moment
-        root, hops = q, 0
-        while root.parent_id and hops < 20:
-            parent = repo.get_question(root.parent_id)
-            if parent is None:
-                break
-            root, hops = parent, hops + 1
-        return answer_moment(root.window_ts, root.created_at)
+        from ..domain.labeling.board import moment_of
+        return moment_of(repo, q)
+
+    async def _questions_changed(person_id: str) -> None:
+        """Show the new list on HA right away, not at the next tick."""
+        publish = getattr(deps.get("notifier"), "publish_questions", None)
+        if publish is not None:
+            try:
+                await publish(person_id)
+            except Exception:
+                log.exception("publishing open questions failed")
 
     # ── feedback: notification action taps, forwarded by the HA integration ─
     @api.post("/feedback/action")
     async def _feedback_action(body: dict) -> dict:
-        return await feedback_action(body)
+        out = await feedback_action(body)
+        q = _question_of(body)
+        if q is not None:
+            await _questions_changed(q.person_id)
+        return out
+
+    def _question_of(body: dict):
+        parts = str(body.get("action", "")).split("_", 2)
+        return repo.get_question(int(parts[1])) \
+            if len(parts) == 3 and parts[1].isdigit() else None
 
     async def feedback_action(body: dict, push: bool = True) -> dict:
-        """body: {"action": "HEARTH_<qid>_<idx|more>", "device": "..."} — sent by
-        the Hearth integration's event-bus listener. No automations involved.
+        """body: {"action": "HEARTH_<qid>_<idx|activity|more|skip>", "device": "..."}
+        — sent by the Hearth integration's event-bus listener. No automations
+        involved.
 
-        A numeric idx is a concrete answer (records the label). The "more" token
+        A numeric idx or an activity's slug is a concrete answer (records the
+        label). "skip" closes the question without one. The "more" token
         is the No/Other escape: it supersedes this question and pushes a FOLLOW-UP
         notification with the next batch of options, repeating until one is picked."""
         action = str(body.get("action", ""))
@@ -2377,7 +2389,7 @@ def build_api_router(deps: dict) -> APIRouter:
             if not nid or verdict not in ("yes", "no"):
                 raise HTTPException(400, "malformed device action")
             return await _decide_node(nid, "integrate" if verdict == "yes" else "skip")
-        parts = action.split("_")
+        parts = action.split("_", 2)            # a slug may hold underscores itself
         if len(parts) != 3 or parts[0] != "HEARTH":
             raise HTTPException(400, "not a hearth action")
         try:
@@ -2419,14 +2431,21 @@ def build_api_router(deps: dict) -> APIRouter:
                     log.exception("follow-up notification failed (stays in inbox)")
             return {"ok": True, "followup": child.id, "options": batch}
 
+        from ..domain.labeling.board import SKIP
+        if parts[2] == SKIP:
+            repo.supersede_question(qid)
+            return {"ok": True, "note": "skipped"}
+
         # ── concrete answer ─────────────────────────────────────────────────
-        try:
+        if parts[2].isdigit():
             idx = int(parts[2])
-        except ValueError:
-            raise HTTPException(400, "malformed action id")
-        if idx >= len(q.alternatives):
-            raise HTTPException(400, "option index out of range")
-        answer_slug = q.alternatives[idx]
+            if idx >= len(q.alternatives):
+                raise HTTPException(400, "option index out of range")
+            answer_slug = q.alternatives[idx]
+        elif parts[2] in {a.slug for a in repo.activities()}:
+            answer_slug = parts[2]
+        else:
+            raise HTTPException(400, "unknown answer")
         repo.answer_question(qid, answer_slug)
         tsdb = deps.get("tsdb")
         if tsdb is not None:
