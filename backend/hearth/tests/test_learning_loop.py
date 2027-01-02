@@ -533,7 +533,8 @@ def test_open_questions_carry_every_choice_in_plain_words(api):
     [b] = open_board(repo, "alice")
     assert b["id"] == q.id and b["text"].startswith("What were you doing at ")
     assert [c["title"] for c in b["choices"]] == ["Cooking", "Just at home"]
-    assert [c["choice"] for c in b["more"]] == ["movie", "deep_work"]    # never "away"
+    # also what Hearth had ruled out: the answer must be able to correct it
+    assert {c["choice"] for c in b["more"]} == {"away", "movie", "deep_work"}
     assert open_board(repo, "bob") == []
 
 

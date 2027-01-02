@@ -29,11 +29,12 @@ def moment_of(repo, q) -> datetime:
 
 def choices_for(q, activities) -> tuple[list[str], list[str]]:
     """(likely, others): the question's own options first, then every other
-    activity, minus what it ruled out up front (you were home: not "away")."""
+    activity. Also those Hearth had ruled out ("you were home", so not asleep
+    or away): that is its guess, and the answer is there to correct it."""
     likely = list(q.alternatives)
     probs = q.probabilities or {q.predicted: q.confidence}
     return likely, [s for s in option_universe(probs, activities)
-                    if s not in likely and s not in q.asked]
+                    if s not in likely]
 
 
 def open_board(repo, person_id: str) -> list[dict]:
