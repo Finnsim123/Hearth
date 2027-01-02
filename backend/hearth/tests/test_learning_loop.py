@@ -139,6 +139,38 @@ def test_new_answers_may_replace_the_live_model():
     assert promotion_gate(rec(0.80, 10, recipe=2), rec(0.99, 10))
 
 
+def test_models_are_compared_on_answers_neither_has_seen():
+    from hearth.domain.training.trainer import _head_to_head, promotion_explain
+    idx = pd.date_range(T0, periods=24, freq="30min")
+    feats = pd.DataFrame({"x": 1.0}, index=idx)
+    truth = pd.Series(["home"] * 24, index=idx)
+    confirmed = pd.Series("confirmed", index=idx)
+
+    class Live:                                  # right only on what it knew
+        def predict_proba(self, X):
+            ok = X.index < idx[10]
+            return pd.DataFrame({"home": ok * 1.0, "away": ~ok * 1.0}, index=X.index)
+    live = ModelRecord(person_id="a", version="v1", algo="rf", feature_set="f", metrics={
+        "recipe": 3, "accuracy_confirmed": 1.0, "n_confirmed": 10,
+        "answered_slots": [int(t.timestamp()) // 1800 for t in idx[:10]]})
+
+    def new(right):
+        probs = pd.DataFrame({"home": [1.0 * r for r in right],
+                              "away": [1.0 * (not r) for r in right]}, index=idx)
+        h = _head_to_head(Live(), live, feats, probs, truth, confirmed)
+        return ModelRecord(person_id="a", version="v2", algo="rf", feature_set="f", metrics={
+            "recipe": 3, "accuracy_confirmed": 0.85, "n_confirmed": 24, "head_to_head": h})
+    better = new([False] * 4 + [True] * 20)
+    assert better.metrics["head_to_head"]["n"] == 14
+    # a perfect score on ten old answers is not unbeatable
+    assert promotion_gate(better, live) and promotion_explain(better, live)["promoted"]
+    Live.predict_proba = lambda self, X: pd.DataFrame({"home": 1.0, "away": 0.0}, index=X.index)
+    worse = new([True] * 10 + [False] * 5 + [True] * 9)
+    assert not promotion_gate(worse, live)
+    assert promotion_explain(worse, live)["basis"] == "same answers"
+    assert promotion_gate(new([True] * 22 + [False] * 2), live)      # could be chance
+
+
 # ── answers: the right moment, corrections, lateness ───────────────────────
 def _event(slug, at=None, window=T0, source="notification"):
     return LabelEvent(person_id="alice", window_ts=window, label=slug, at=at,

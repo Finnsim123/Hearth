@@ -65,3 +65,37 @@ def test_noop_when_enough_windows_exist():
     assert ensure_history(tsdb, FakeRepo(), "alex", T0, T1,
                           have=250, need=100) == 0
     assert tsdb.written == []
+
+
+def test_windows_around_answers_are_filled_in():
+    from datetime import timedelta
+
+    from hearth.domain.features.pipeline import ensure_answered
+    half_hours = pd.date_range(T0, T1, freq="30min")
+    noon = T0 + timedelta(hours=12, minutes=40)
+    tsdb = FakeTsdb()
+    # 12:15..12:35 label 12:40 (5 to 25 minutes in); 12:30 is there already, and
+    # the run is built in one go
+    assert ensure_answered(tsdb, FakeRepo(), "alex", half_hours, [noon]) == 5
+    assert len(tsdb.written) == 1
+    complete = pd.date_range(T0, T1, freq="5min")
+    assert ensure_answered(tsdb, FakeRepo(), "alex", complete, [noon]) == 0
+    # from before there was any history: nothing to build
+    assert ensure_answered(tsdb, FakeRepo(), "alex", half_hours,
+                           [T0 - timedelta(days=3)]) == 0
+
+
+def test_short_history_is_rebuilt_once_per_version():
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from hearth.domain.training.trainer import _history_is_short
+    settings = {}
+    repo = SimpleNamespace(get_setting=lambda k, d=None: settings.get(k, d))
+    tsdb = SimpleNamespace(first_raw_time=lambda: T0 - timedelta(days=90))
+    live_only = pd.DataFrame(index=pd.date_range(T0, T1, freq="5min"))
+    start = T0 - timedelta(days=700)
+    assert _history_is_short(live_only, tsdb, repo, "alex", "v2", start)
+    settings["history.rebuilt.alex"] = "v2"
+    assert not _history_is_short(live_only, tsdb, repo, "alex", "v2", start)
+    assert _history_is_short(live_only, tsdb, repo, "alex", "v3", start)

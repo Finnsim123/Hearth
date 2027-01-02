@@ -15,7 +15,7 @@ import pandas as pd
 from ..features.registry import active_feature_set_version
 from ..labeling.merge import merge_labels
 from ..labeling.rules import bootstrap_labels
-from ..schemas import ModelRecord
+from ..schemas import ModelRecord, Provenance
 from .estimators import KNOWN_FAMILIES, make_estimator, tune_hyperparams
 from .evaluate import evaluate_model, wilson_interval
 
@@ -69,7 +69,8 @@ def class_balance_weights(y, cap: float = 8.0):
 
 FILLER_MIN_MASS = 10.0     # see training_weights
 FILLER_SHARE = 0.3
-RECIPE = 2                 # bump when labels/weights/evaluation change so much that
+MIN_SHARED = 5             # answered half hours before two models can be compared
+RECIPE = 3                 # bump when labels/weights/evaluation change so much that
                            # an older model's stored metrics can't be compared
 
 
@@ -213,6 +214,16 @@ def validation_status(n_confirmed: int,
     return "validated" if n_confirmed >= threshold else "provisional"
 
 
+def _history_is_short(feats, tsdb, repo, person_id: str, fset: str, start) -> bool:
+    """After a feature change, live windows soon pass the minimum again while
+    the history under the new version is still missing. One rebuild per version:
+    where there is no raw data, none can be made."""
+    first_raw = getattr(tsdb, "first_raw_time", lambda: None)()
+    if first_raw is None or repo.get_setting(f"history.rebuilt.{person_id}") == fset:
+        return False
+    return feats.index.min() > max(start, first_raw) + timedelta(days=2)
+
+
 def train_person(person_id: str, tsdb, repo, store,
                  weeks: int | None = None, force: bool = False) -> ModelRecord | None:
     cfg = load_training_config(repo)
@@ -230,22 +241,31 @@ def train_person(person_id: str, tsdb, repo, store,
         start = end - timedelta(days=ret_days)
 
     feats = tsdb.read_features(person_id, fset, start, end)
-    if len(feats) < cfg.min_train_windows:
+    if len(feats) < cfg.min_train_windows or \
+            _history_is_short(feats, tsdb, repo, person_id, fset, start):
         # likely an fset change (new device integrated, power mode flipped):
         # history windows exist only under the OLD hash. Rebuild the training
         # range under the active hash, then re-read — otherwise training goes
         # dark for hours and the first model back is fit on a sliver.
         from ..features.pipeline import ensure_history
         try:
-            built = ensure_history(tsdb, repo, person_id, start, end,
-                                   have=len(feats), need=cfg.min_train_windows)
+            built = ensure_history(tsdb, repo, person_id, start, end)
+            repo.set_setting(f"history.rebuilt.{person_id}", fset)
             if built:
                 feats = tsdb.read_features(person_id, fset, start, end)
                 log.info("[%s] rebuilt %d windows under the active feature set",
                          person_id, built)
         except Exception:
             log.exception("feature-history rebuild failed for %s", person_id)
+    events = tsdb.read_labels(person_id, start, end)
     if len(feats):
+        from ..features.pipeline import ensure_answered
+        filled = ensure_answered(tsdb, repo, person_id, feats.index, [
+            e.at for e in events
+            if e.at is not None and e.provenance == Provenance.CONFIRMED])
+        if filled:
+            feats = tsdb.read_features(person_id, fset, start, end)
+            log.info("[%s] built %d missing windows around answers", person_id, filled)
         seen = seen_windows(feats)
         if not seen.all():
             log.info("[%s] leaving out %d of %d windows without sensor data",
@@ -304,7 +324,6 @@ def train_person(person_id: str, tsdb, repo, store,
     bootstrap[out], basis[out] = AWAY, "tracker says away"
     wrong = (presence == "home") & (bootstrap == AWAY)
     bootstrap[wrong], basis[wrong] = default_activity, None
-    events = tsdb.read_labels(person_id, start, end)
     labels, provenance, gold = merge_labels(bootstrap, events)
     # nobody labeled these: no rule matched and no answer (see training_weights)
     filler = basis.isna() & (provenance == "bootstrap")
@@ -510,8 +529,13 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     if judged_on_filler:
         metrics["judged_on_filler"] = True
     answered = labels.index[(provenance == "confirmed").to_numpy()]
+    metrics["answered_slots"] = sorted(set(_slots(answered)))
     if len(answered):
         metrics["last_confirmed"] = answered.max().isoformat()
+    if champ_est is not None and current is not None:
+        h2h = _head_to_head(champ_est, current, feats, probs_p, y_p, prov_p)
+        if h2h:
+            metrics["head_to_head"] = h2h
     metrics["n_train"] = int(len(X_train))
     metrics["feature_count"] = int(X_train.shape[1])
     metrics["validation_status"] = validation_status(
@@ -684,6 +708,47 @@ def _new_answers(label_counts: dict, metrics: dict, current: ModelRecord) -> boo
         ((current.metrics or {}).get("last_confirmed") or "")
 
 
+def _slots(index) -> list[int]:
+    """The half hours these windows start in (epoch / 1800)."""
+    return [int(t.timestamp()) // 1800 for t in index]
+
+
+def _head_to_head(live, current: ModelRecord, feats, probs, y, provenance) -> dict | None:
+    """Both models on the same answers, which neither has learned from. The stored
+    scores can't be compared once there are new answers: each was earned on the
+    answers of its own day, and a handful of easy ones would stay unbeaten."""
+    known = set((current.metrics or {}).get("answered_slots") or [])
+    slots = pd.Series(_slots(y.index), index=range(len(y)))
+    use = ((provenance == "confirmed").to_numpy()
+           & ~slots.isin(known).to_numpy())
+    if not use.any():
+        return None
+    idx = y.index[use]
+    truth = y[use].to_numpy()
+    new_ok = probs[use].idxmax(axis=1).to_numpy() == truth
+    live_ok = live.predict_proba(feats.loc[idx]).idxmax(axis=1).to_numpy() == truth
+    per = pd.DataFrame({"new": new_ok, "live": live_ok}).groupby(
+        slots[use].to_numpy()).mean()                # one vote per half hour
+    return {"live": current.version, "n": int(len(per)),
+            "accuracy_new": round(float(per["new"].mean()), 4),
+            "accuracy_live": round(float(per["live"].mean()), 4),
+            "only_new": int((per["new"] > per["live"]).sum()),
+            "only_live": int((per["live"] > per["new"]).sum())}
+
+
+def _h2h_verdict(new: ModelRecord, current: ModelRecord) -> bool | None:
+    """May the new model take over, judged on those shared answers? None when
+    there are too few. Only a credible loss (sign test, p < 0.1) holds it back:
+    at a draw the one that has learned from more answers is the better bet."""
+    h = (new.metrics or {}).get("head_to_head") or {}
+    if h.get("live") != current.version or h.get("n", 0) < MIN_SHARED:
+        return None
+    from math import comb
+    lost, n = h["only_live"], h["only_live"] + h["only_new"]
+    p = sum(comb(n, k) for k in range(lost, n + 1)) / 2 ** n
+    return p >= 0.1
+
+
 def promotion_gate(new: ModelRecord, current: ModelRecord | None,
                    margin: float = 0.02) -> bool:
     """Promote iff new's accuracy isn't credibly worse (CI overlap, RESEARCH.md
@@ -692,6 +757,9 @@ def promotion_gate(new: ModelRecord, current: ModelRecord | None,
     agreement. No current model -> promote. `margin` is the tolerated CI slack."""
     if current is None or not _comparable(new.metrics, current):
         return True
+    verdict = _h2h_verdict(new, current)
+    if verdict is not None:
+        return verdict
     # prefer the unbiased gold metric, then confirmed, then bootstrap
     for key, n_key in (("accuracy_gold", "n_gold"), ("accuracy_confirmed", "n_confirmed")):
         n_new, n_cur = new.metrics.get(n_key, 0), current.metrics.get(n_key, 0)
@@ -719,6 +787,13 @@ def promotion_explain(new: ModelRecord, current: ModelRecord | None,
                 "reason": "The live model was scored in an older way that can't "
                           "be compared, so the new one takes over."}
     veto = (new.metrics.get("churn") or {}).get("veto")
+    verdict = _h2h_verdict(new, current)
+    if verdict is not None and not (verdict and veto):
+        h = new.metrics["head_to_head"]
+        return {"promoted": verdict, "basis": "same answers",
+                "reason": f"On {h['n']} answers neither had learned from: "
+                          f"{h['accuracy_new']:.0%} right, the live model "
+                          f"{h['accuracy_live']:.0%}."}
     for key, n_key, lbl in (("accuracy_gold", "n_gold", "real-world"),
                             ("accuracy_confirmed", "n_confirmed", "confirmed")):
         n_new, n_cur = new.metrics.get(n_key, 0), current.metrics.get(n_key, 0)

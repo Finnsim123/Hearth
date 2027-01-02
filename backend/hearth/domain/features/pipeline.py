@@ -559,6 +559,38 @@ def ensure_history(tsdb, repo, person_id: str, start, end, *,
     return built
 
 
+def ensure_answered(tsdb, repo, person_id: str, have: pd.DatetimeIndex,
+                    moments: list[datetime]) -> int:
+    """Live, a window starts every 5 minutes, so an answer labels about five of
+    them. A rebuilt or imported history has one per half hour, and the answers,
+    the scarcest thing there is, would count for a fifth. This builds the missing
+    windows around every answered moment."""
+    if not len(have):
+        return 0
+    first, have_s = have.min().timestamp(), {int(t.timestamp()) for t in have}
+    missing = set()
+    for m in moments:
+        at = m.timestamp()
+        for s in range(int(-(-(at - 1500) // 300)) * 300, int(at - 300) + 1, 300):
+            if s >= first and s not in have_s:
+                missing.add(s)
+    runs: list[list[int]] = []
+    for s in sorted(missing):                # answers close together: one read
+        if runs and s - runs[-1][1] <= 3600:
+            runs[-1][1] = s
+        else:
+            runs.append([s, s])
+    built = 0
+    for a, b in runs:
+        try:
+            built += len(build_windows(
+                tsdb, repo, person_id, datetime.fromtimestamp(a, timezone.utc),
+                datetime.fromtimestamp(b, timezone.utc) + WINDOW, stride_min=5))
+        except Exception:
+            log.exception("windows around an answer failed for %s", person_id)
+    return built
+
+
 def build_latest_windows(tsdb, repo) -> None:
     """Scheduler entrypoint: build any complete-but-unwritten windows for every
     enabled person, then heartbeat."""
