@@ -532,7 +532,7 @@ def test_open_questions_carry_every_choice_in_plain_words(api):
     q = _question(repo, alternatives=["cooking", "home"], asked=["away", "cooking", "home"])
     [b] = open_board(repo, "alice")
     assert b["id"] == q.id and b["text"].startswith("What were you doing at ")
-    assert [c["title"] for c in b["choices"]] == ["Cooking", "Just at home"]
+    assert [c["title"] for c in b["choices"]] == ["Cooking", "Home, awake"]
     # also what Hearth had ruled out: the answer must be able to correct it
     assert {c["choice"] for c in b["more"]} == {"away", "movie", "deep_work"}
     assert open_board(repo, "bob") == []
@@ -625,3 +625,83 @@ async def test_no_old_questions_while_travelling(label, asked, monkeypatch):
     monkeypatch.setattr(label_quality, "mark_asked", lambda *a: None)
     await harvest.run_harvest(repo, tsdb)
     assert len(saved) == asked
+
+
+def test_own_words_become_an_activity_under_home(api):
+    from hearth.domain.labeling.board import open_board
+    from hearth.domain.labeling.own_words import clean
+    from hearth.domain.schemas import Activity
+    client, repo, tsdb = api
+    home = repo.save_activity(Activity(slug="home", name="Home"))
+    repo.save_activity(Activity(slug="deep_work", name="Deep work", parent_id=home.id))
+
+    def answer(words):
+        q = _question(repo)
+        return client.post("/api/feedback/action",
+                           json={"action": f"HEARTH_{q.id}_own:{words}"})
+    assert answer("  reading a\nbook ").json()["answer"] == "reading_a_book"
+    assert answer("Reading a BOOK").json()["answer"] == "reading_a_book"    # no double
+    assert answer("deep work").json()["answer"] == "deep_work"              # exists
+    assert answer("skip").json()["answer"] == "own_skip"
+    assert answer(" <> ").status_code == 400
+    assert clean("<b>Zug</b> [x](y)" + "a" * 60) == ("bZug/b x(y)" + "a" * 60)[:40]
+    new = next(a for a in repo.activities() if a.slug == "reading_a_book")
+    assert (new.name, new.parent_id) == ("Reading a book", home.id)
+    # next time it is a tap
+    _question(repo)
+    assert "Reading a book" in [o["title"] for o in open_board(repo, "alice")[0]["more"]]
+
+
+def test_own_words_stay_out_of_ai_prompts(api):
+    from hearth.adapters.openrouter_llm import OpenRouterAdvisor
+    from hearth.domain.labeling.own_words import activity_for
+    from hearth.domain.schemas import Activity
+    _, repo, _ = api
+    repo.save_activity(Activity(slug="home", name="Home"))
+    activity_for(repo, "something private")
+    assert "private" not in OpenRouterAdvisor(repo)._household_activities()
+
+
+def test_a_word_typed_once_is_not_a_class_yet(api):
+    from hearth.domain.labeling.own_words import MIN_ANSWERS, activity_for, too_few
+    from hearth.domain.schemas import LabelEvent, Provenance
+    _, repo, _ = api
+    slug = activity_for(repo, "painting")
+    now = datetime.now(UTC)
+    events = [LabelEvent(person_id="alice", window_ts=now - timedelta(hours=i), label=slug,
+                         provenance=Provenance.CONFIRMED, source="notification")
+              for i in range(MIN_ANSWERS)]
+    assert too_few(repo, []) == too_few(repo, events[:-1]) == {slug}
+    assert too_few(repo, events) == set()
+
+
+def test_earlier_questions_can_be_answered_and_corrected(api):
+    from hearth.domain.labeling.board import earlier_board
+    from hearth.domain.schemas import Activity
+    client, repo, tsdb = api
+    for slug in ("home", "cooking", "movie"):
+        repo.save_activity(Activity(slug=slug, name=slug.capitalize()))
+
+    def act(x):
+        return client.post("/api/feedback/action", json={"action": x}).json()
+
+    def answers():
+        return {e["id"]: e["answer"] for e in earlier_board(repo, "alice")}
+    missed = _question(repo)
+    repo.expire_questions(datetime.now(UTC) + timedelta(minutes=1))
+    forgot, replaced = _question(repo), _question(repo)
+    act(f"HEARTH_{forgot.id}_skip")
+    follow = act(f"HEARTH_{replaced.id}_more")["followup"]
+    act(f"HEARTH_{follow}_home")
+    assert answers() == {missed.id: None, forgot.id: "skip", follow: "home"}
+
+    act(f"HEARTH_{missed.id}_movie")
+    act(f"HEARTH_{missed.id}_cooking")              # a correction
+    act(f"HEARTH_{missed.id}_cooking")              # the same again: nothing
+    act(f"HEARTH_{missed.id}_0")                    # an old button: nothing
+    act(f"HEARTH_{forgot.id}_movie")
+    act(f"HEARTH_{replaced.id}_movie")              # its follow-up has the answer
+    assert answers() == {missed.id: "cooking", forgot.id: "movie", follow: "home"}
+    assert [e.label for e in tsdb.labels] == ["home", "movie", "cooking", "movie"]
+    assert next(e for e in earlier_board(repo, "alice")
+                if e["id"] == follow)["answer_title"] == "Home, awake"

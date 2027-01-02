@@ -2399,9 +2399,20 @@ def build_api_router(deps: dict) -> APIRouter:
         q = repo.get_question(qid)
         if q is None:
             raise HTTPException(404, "unknown question")
+        # The dashboard names an activity (or the person's own words): that is a
+        # deliberate choice, so it may also correct an answer. A button on an old
+        # notification only has a number and may not.
+        from ..domain.labeling.own_words import PREFIX, activity_for
+        if parts[2].startswith(PREFIX):
+            parts[2] = activity_for(repo, parts[2][len(PREFIX):]) or ""
+        named = parts[2] in {a.slug for a in repo.activities()}
+        if named and q.status == "answered":
+            if q.answer == parts[2]:
+                return {"ok": True, "note": "already answered"}
         # "expired" only means it left the inbox. The notification can still be on
         # the phone and says which moment it is about: a late answer is an answer.
-        if q.status not in ("open", "expired"):
+        elif q.status not in ("open", "expired") and not (
+                named and not repo.has_followup(qid)):
             return {"ok": True, "note": "already answered"}
 
         # ── escape: "No" / "Other" → send the next batch as a follow-up ──────
@@ -2442,7 +2453,7 @@ def build_api_router(deps: dict) -> APIRouter:
             if idx >= len(q.alternatives):
                 raise HTTPException(400, "option index out of range")
             answer_slug = q.alternatives[idx]
-        elif parts[2] in {a.slug for a in repo.activities()}:
+        elif named:
             answer_slug = parts[2]
         else:
             raise HTTPException(400, "unknown answer")

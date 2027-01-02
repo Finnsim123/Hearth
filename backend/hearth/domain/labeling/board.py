@@ -7,11 +7,13 @@ same way a tap on a notification does.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from .merge import answer_moment
-from .phrasing import button_titles, clock, is_home_question, option_universe
+from .phrasing import HOME, button_titles, clock, option_universe
 
+EARLIER_DAYS, EARLIER_MAX = 14, 30     # longer ago nobody remembers, and HA
+                                       # doesn't store attributes over 16 KB
 SKIP = "skip"          # "I don't remember": closes the question, teaches nothing
 
 
@@ -37,6 +39,41 @@ def choices_for(q, activities) -> tuple[list[str], list[str]]:
                     if s not in likely]
 
 
+def _options(slugs, activities) -> list[dict]:
+    """"Home" next to cooking and gaming reads as all of them, so say what it
+    means: home and awake, nothing in particular."""
+    return [{"choice": s, "title": "Home, awake" if s == HOME else t}
+            for s, t in zip(slugs, button_titles(slugs, activities))]
+
+
+def _text(at, tz) -> str:
+    return f"What were you doing at {clock(at, tz)}?"
+
+
+def all_options(repo) -> list[dict]:
+    activities = repo.activities()
+    return _options([a.slug for a in activities if a.enabled], activities)
+
+
+def earlier_board(repo, person_id: str) -> list[dict]:
+    """The questions of the last days that are closed, newest moment first:
+    missed ones can still be answered, answers can be corrected. `answer` is
+    None when missed and "skip" when the person didn't remember."""
+    title = {o["choice"]: o["title"] for o in _options(
+        [a.slug for a in repo.activities()], repo.activities())}
+    tz = repo.get_setting("timezone", "UTC") or "UTC"
+    since = datetime.now(timezone.utc) - timedelta(days=EARLIER_DAYS)
+    out = []
+    for q in repo.earlier_questions(person_id, since, EARLIER_MAX):
+        at = moment_of(repo, q)
+        answer = SKIP if q.status == "superseded" else q.answer
+        out.append({"id": q.id, "at": at.isoformat(), "text": _text(at, tz),
+                    "answer": answer,
+                    "answer_title": "I don't remember" if answer == SKIP
+                    else title.get(answer, answer)})
+    return sorted(out, key=lambda x: x["at"], reverse=True)
+
+
 def open_board(repo, person_id: str) -> list[dict]:
     """The person's open questions, oldest moment first."""
     activities = repo.activities()
@@ -45,12 +82,8 @@ def open_board(repo, person_id: str) -> list[dict]:
     for q in repo.open_questions(person_id):
         at = moment_of(repo, q)
         likely, others = choices_for(q, activities)
-        home_q = is_home_question(q.asked, q.alternatives)
-
-        def options(slugs, home_q=home_q):
-            return [{"choice": s, "title": t} for s, t in
-                    zip(slugs, button_titles(slugs, activities, home_question=home_q))]
         out.append({"id": q.id, "at": at.isoformat(),
-                    "text": f"What were you doing at {clock(at, tz)}?",
-                    "choices": options(likely), "more": options(others)})
+                    "text": _text(at, tz),
+                    "choices": _options(likely, activities),
+                    "more": _options(others, activities)})
     return sorted(out, key=lambda x: x["at"])

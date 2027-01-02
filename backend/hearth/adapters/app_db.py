@@ -545,6 +545,21 @@ class AppDb:
                 stmt = stmt.where(QuestionRow.person_id == person)
             return [self._question(r) for r in s.scalars(stmt).all()]
 
+    def has_followup(self, question_id: int) -> bool:
+        with Session(self.engine) as s:
+            return s.scalars(select(QuestionRow.id).where(
+                QuestionRow.parent_id == question_id)).first() is not None
+
+    def earlier_questions(self, person: str, since: datetime, limit: int) -> list[Question]:
+        """Questions that are no longer open, newest first. One that was replaced
+        by a follow-up is left out: the follow-up is about the same moment."""
+        with Session(self.engine) as s:
+            replaced = select(QuestionRow.parent_id).where(QuestionRow.parent_id.is_not(None))
+            return [self._question(r) for r in s.scalars(select(QuestionRow).where(
+                QuestionRow.person_id == person, QuestionRow.status != "open",
+                QuestionRow.created_at >= since, QuestionRow.id.not_in(replaced))
+                .order_by(QuestionRow.created_at.desc()).limit(limit)).all()]
+
     def get_question(self, question_id: int) -> Question | None:
         with Session(self.engine) as s:
             r = s.get(QuestionRow, question_id)

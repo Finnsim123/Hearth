@@ -120,8 +120,11 @@ class HaRestNotifier:
         and their choices as attributes, so a dashboard can show and answer them.
         Sent when something changed, and now and then because HA forgets such a
         state at a restart."""
-        from ..domain.labeling.board import open_board
-        board = open_board(self.repo, person_id)
+        from ..domain.labeling.board import all_options, earlier_board, open_board
+        board = {"questions": open_board(self.repo, person_id),
+                 "earlier": earlier_board(self.repo, person_id),
+                 "options": all_options(self.repo),
+                 "own": True}           # an answer may also be somebody's own words
         last, when = self._published.get(person_id, (None, 0.0))
         if board == last and time.monotonic() - when < REPUBLISH_S:
             return False
@@ -130,9 +133,9 @@ class HaRestNotifier:
             return False
         entity = f"sensor.hearth_{re.sub(r'[^a-z0-9_]', '_', person_id.lower())}_questions"
         name = next((p.name for p in self.repo.persons() if p.id == person_id), person_id)
-        payload = {"state": str(len(board)),
+        payload = {"state": str(len(board["questions"])),
                    "attributes": {"friendly_name": f"Hearth questions for {name}",
-                                  "icon": "mdi:chat-question", "questions": board}}
+                                  "icon": "mdi:chat-question", **board}}
         try:
             ha_gate.check(conn)
             async with aiohttp.ClientSession() as session:

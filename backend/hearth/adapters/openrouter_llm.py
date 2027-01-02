@@ -126,7 +126,10 @@ class OpenRouterAdvisor:
         if not callable(get):
             return ""
         try:
-            names = [a.name for a in get() if getattr(a, "enabled", True)]
+            from ..domain.labeling.own_words import own_slugs
+            own = own_slugs(self.repo)          # somebody's own words stay here
+            names = [a.name for a in get()
+                     if getattr(a, "enabled", True) and a.slug not in own]
         except Exception:
             return ""
         return ", ".join(dict.fromkeys(n for n in names if n))

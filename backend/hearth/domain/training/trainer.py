@@ -322,6 +322,11 @@ def train_person(person_id: str, tsdb, repo, store,
         to_coarse)
     activities = repo.activities()
     pmap = parent_map(activities)
+    # words somebody typed once or twice are not a class yet (own_words.py)
+    from ..labeling.own_words import too_few
+    rare = too_few(repo, events)
+    if rare:
+        labels = labels.map(lambda lab: to_coarse(lab, pmap) if lab in rare else lab)
     coarse_labels = labels.map(lambda lab: to_coarse(lab, pmap))
 
     record = _fit_node(person_id, "root", root_feats, coarse_labels, provenance, gold,
