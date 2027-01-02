@@ -521,11 +521,10 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     train_acc = float((est.predict_proba(X_train).idxmax(axis=1) == y_train).mean())
     metrics["accuracy_train"] = round(train_acc, 4)
     metrics["hyperparams"] = params
-    # every class needs a few real examples to calibrate on: with one or two, the
-    # curve would push exactly the rare, just-learned activity down to nothing
+    # every class needs a few real examples to calibrate on
     counts = y_val.value_counts()
     if len(X_val) >= 100 and all(counts.get(c, 0) >= 5 for c in est.classes_):
-        # AFTER evaluation (metrics stay honest). Fit isotonic on an EARLIER
+        # AFTER evaluation (metrics stay honest). Fit on an EARLIER
         # calib slice and measure reliability out-of-sample on the later check
         # slice (audit F4 — don't fit and trust on the same points), then refit
         # on all of val for deployment: the reported Brier/ECE reflects
@@ -613,8 +612,8 @@ def _fit_node(person_id: str, node: str, feats, labels, provenance, gold,
     # days, which is where the newest answers are; the scores and the calibration
     # it earned carry over.
     shipped = _fit_fold(np.ones(len(feats), dtype=bool))
-    if getattr(est, "calibrators", None) and set(shipped.classes_) == set(est.classes_):
-        shipped.calibrators = est.calibrators
+    if metrics.get("calibrated") and set(shipped.classes_) == set(est.classes_):
+        shipped.temperature = getattr(est, "temperature", 1.0)
     metrics["n_train_shipped"] = int(len(feats))
 
     stem = person_id if node == "root" else f"{person_id}-{node}"

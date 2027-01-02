@@ -120,7 +120,7 @@ def test_calibration_fixes_overconfidence():
     est = RandomForestEstimator(n_estimators=60)
     est.fit(X.iloc[:400], y.iloc[:400])
     est.calibrate(X.iloc[400:], y.iloc[400:])
-    assert est.calibrators                          # fitted
+    assert est.temperature > 1                      # fitted: less sure
     probs = est.predict_proba(X.iloc[400:])
     assert np.allclose(probs.sum(axis=1), 1.0)      # still a distribution
     # calibrated confidence should track empirical accuracy within ~12pts
@@ -168,3 +168,38 @@ def test_time_granularity_changes_columns_and_hash():
     # each granularity yields a DISTINCT feature-set hash (clean retrain)
     hashes = {feature_set_version([], g) for g in ("full", "coarse", "none")}
     assert len(hashes) == 3
+
+
+def test_calibration_never_changes_which_activity_wins():
+    """Few "home" examples in the held-out days, and the model wrongly sure in
+    them: calibration may make it less sure, but not turn a clear "home" into
+    "sleeping"."""
+    import numpy as np
+    import pandas as pd
+    from hearth.domain.training.estimators import make_estimator
+    rng = np.random.default_rng(0)
+    y = pd.Series(np.repeat(["home", "sleeping", "away"], 100))
+    X = pd.DataFrame({"a": y.map({"home": 0., "sleeping": 1., "away": 2.})
+                      + rng.normal(0, .25, 300)})
+    est = make_estimator("random_forest")
+    est.fit(X, y)
+    before = est.predict_proba(X)
+    # the held-out slice: every certain "home" was really something else
+    days = pd.concat([X[y == "home"].iloc[:30], X[y != "home"].iloc[::2]])
+    truth = pd.concat([pd.Series(["sleeping"] * 25 + ["home"] * 5,
+                                 index=days.index[:30]), y[y != "home"].iloc[::2]])
+    assert est.calibrate(days, truth) is True
+    after = est.predict_proba(X)
+    assert (after.idxmax(axis=1) == before.idxmax(axis=1)).all()
+    assert np.allclose(after.sum(axis=1), 1)
+
+
+def test_a_model_saved_with_the_old_curves_still_predicts_without_them():
+    import pandas as pd
+    from hearth.domain.training.estimators import make_estimator
+    X = pd.DataFrame({"a": [0., 0., 1., 1.] * 5})
+    est = make_estimator("random_forest")
+    est.fit(X, pd.Series(["home", "home", "sleeping", "sleeping"] * 5))
+    del est.temperature
+    est.calibrators = {"home": None}
+    assert est.predict_proba(X)["home"].iloc[0] > 0.9

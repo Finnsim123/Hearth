@@ -75,9 +75,18 @@ def _tree_shap(est, X: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(index=X.index)
 
 
+TEMPERATURES = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5, 3.0]
+
+
+def _sharpen(probs: pd.DataFrame, t: float) -> pd.DataFrame:
+    """t < 1 makes the model surer, t > 1 less sure; the order stays."""
+    p = probs.clip(lower=1e-3) ** (1.0 / t)
+    return p.div(p.sum(axis=1), axis=0)
+
+
 class _SklearnEstimator:
     """Shared Estimator-port behaviour over any sklearn classifier with
-    predict_proba (align, isotonic calibration, importances). Subclasses set the
+    predict_proba (align, calibration, importances). Subclasses set the
     model and may override importances()/explain()."""
 
     supports_sample_weight = True
@@ -85,7 +94,7 @@ class _SklearnEstimator:
     def __init__(self, model):
         self.model = model
         self.columns: list[str] = []
-        self.calibrators: dict = {}
+        self.temperature = 1.0
 
     @property
     def classes_(self) -> list[str]:
@@ -115,30 +124,32 @@ class _SklearnEstimator:
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
         probs = self.model.predict_proba(self._align(X))
         df = pd.DataFrame(probs, index=X.index, columns=self.classes_)
-        if self.calibrators:
-            for cls, iso in self.calibrators.items():
-                if cls in df.columns:
-                    df[cls] = iso.predict(df[cls].to_numpy())
-            row_sums = df.sum(axis=1).replace(0, 1.0)
-            df = df.div(row_sums, axis=0)
-        return df
+        t = getattr(self, "temperature", 1.0)       # models saved before it existed
+        return df if t == 1.0 else _sharpen(df, t)
 
     def calibrate(self, X_val: pd.DataFrame, y_val: pd.Series) -> bool:
-        """Per-class isotonic regression on a held-out split, so every downstream
+        """Temperature scaling (Guo 2017) on a held-out split, so every downstream
         threshold (asking, evidence cap, promotion) reads confidence as a real
-        probability. Returns True if any class was calibrated."""
-        from sklearn.isotonic import IsotonicRegression
-        raw = self.model.predict_proba(self._align(X_val))
-        raw = pd.DataFrame(raw, index=X_val.index, columns=self.classes_)
-        self.calibrators = {}
-        for cls in self.classes_:
-            target = (y_val == cls).astype(float)
-            if target.nunique() < 2:
-                continue
-            iso = IsotonicRegression(y_min=0.001, y_max=0.999, out_of_bounds="clip")
-            iso.fit(raw[cls].to_numpy(), target.to_numpy())
-            self.calibrators[cls] = iso
-        return bool(self.calibrators)
+        probability. One number for all classes: it makes the model surer or less
+        sure, and can never change WHICH activity wins. (A curve per class did:
+        the held-out days hold few examples of plain "home", and it learned from
+        them that a certain "home" means asleep.)"""
+        import numpy as np
+        raw = pd.DataFrame(self.model.predict_proba(self._align(X_val)),
+                           index=X_val.index, columns=self.classes_)
+        known = y_val.isin(set(self.classes_)).to_numpy()
+        if known.sum() < 2:
+            return False
+        raw, truth = raw[known], y_val[known]
+        at = raw.columns.get_indexer(truth)
+        # every activity counts the same, however often these days had it
+        weight = (1.0 / truth.map(truth.value_counts())).to_numpy(dtype=float)
+
+        def loss(t: float) -> float:
+            p = _sharpen(raw, t).to_numpy()[np.arange(len(raw)), at]
+            return float(np.average(-np.log(np.clip(p, 1e-6, 1)), weights=weight))
+        self.temperature = float(min(TEMPERATURES, key=loss))
+        return True
 
     def explain(self, X: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(index=X.index)        # no attribution by default
@@ -227,6 +238,14 @@ class EmbeddingEstimator:
 
     def calibrate(self, X_val, y_val) -> bool:
         return self.head.calibrate(self._embed(X_val), y_val)
+
+    @property
+    def temperature(self) -> float:
+        return getattr(self.head, "temperature", 1.0)
+
+    @temperature.setter
+    def temperature(self, t: float) -> None:
+        self.head.temperature = t
 
     def importances(self) -> dict:
         return self.head.importances()
